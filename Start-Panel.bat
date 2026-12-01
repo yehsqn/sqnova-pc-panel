@@ -5,7 +5,7 @@ set PYTHONUTF8=1
 cd /d "%~dp0"
 
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -c "import sys, fastapi, uvicorn, qrcode, mss, pycaw, sounddevice, numpy" >nul 2>&1
+    ".venv\Scripts\python.exe" -c "import sys, fastapi, uvicorn, qrcode, mss, pycaw, sounddevice, numpy, pystray" >nul 2>&1
     if not errorlevel 1 goto :run_panel
     echo [!] Sanal ortam baska bir bilgisayardan tasindigi veya eksik oldugu icin yenileniyor...
 )
@@ -88,11 +88,9 @@ if /i "%~1"=="--console" (
     exit /b 0
 )
 if exist ".venv\Scripts\pythonw.exe" (
-    start "sqnova PC Kontrol" ".venv\Scripts\pythonw.exe" start_panel.py
+    start "sqnova PC Kontrol" ".venv\Scripts\pythonw.exe" tray_app.py --open
 ) else (
-    start "sqnova PC Kontrol" /min ".venv\Scripts\python.exe" start_panel.py
+    start "sqnova PC Kontrol" /min ".venv\Scripts\python.exe" tray_app.py --open
 )
-echo [*] sqnova PC Kontrol Paneli arka planda baslatildi!
-echo [*] QR sayfasi aciliyor (http://127.0.0.1:8765/qr)...
-timeout /t 2 /nobreak >nul
+echo [*] sqnova PC Kontrol uygulamasi sistem tepsisinde baslatildi!
 exit /b 0

@@ -1376,3 +1376,33 @@ def test_relay_binary_ws_frame_forwarding():
         server.should_exit = True
         srv_thread.join(timeout=3.0)
 
+
+def test_tray_app_helpers_and_icon_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import install_app
+    import install_autostart as ia
+    import tray_app
+
+    out_ico = tmp_path / "sqnova.ico"
+    generated = install_app.generate_app_icon(out_path=out_ico)
+    assert generated.exists()
+    assert generated.stat().st_size > 100
+
+    img = tray_app.build_tray_icon_image()
+    assert img.size == (64, 64)
+    assert img.mode == "RGBA"
+
+    cfg_relay = PanelConfig(port=8765, relay_url="https://sqnova-pc-relay.onrender.com/")
+    assert tray_app._best_share_url(cfg_relay) == "https://sqnova-pc-relay.onrender.com"
+
+    cfg_local = PanelConfig(port=8765)
+    assert tray_app._best_share_url(cfg_local) == "http://127.0.0.1:8765/qr"
+
+    fake_startup = tmp_path / "Startup"
+    fake_vbs = fake_startup / "PCKontrolPaneli.vbs"
+    monkeypatch.setattr(ia, "STARTUP_DIR", fake_startup)
+    monkeypatch.setattr(ia, "SHORTCUT_VBS", fake_vbs)
+    assert ia.is_autostart_enabled() is False
+    ia.install_autostart()
+    assert ia.is_autostart_enabled() is True
+    assert "tray_app.py" in fake_vbs.read_text(encoding="utf-16")
+

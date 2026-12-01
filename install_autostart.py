@@ -12,11 +12,11 @@ SHORTCUT_VBS = STARTUP_DIR / "PCKontrolPaneli.vbs"
 
 
 def install_autostart() -> Path:
-    """Create a silent Startup VBScript that launches the panel on Windows logon."""
+    """Create a silent Startup VBScript that launches the tray app on Windows logon."""
     pythonw = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
     if not pythonw.exists():
         pythonw = BASE_DIR / ".venv" / "Scripts" / "python.exe"
-    script = BASE_DIR / "start_panel.py"
+    script = BASE_DIR / "tray_app.py"
 
     STARTUP_DIR.mkdir(parents=True, exist_ok=True)
     vbs_content = (
@@ -24,10 +24,15 @@ def install_autostart() -> Path:
         'Set WshEnv = WshShell.Environment("PROCESS")\n'
         'WshEnv("PANEL_NO_BROWSER") = "1"\n'
         f'WshShell.CurrentDirectory = "{BASE_DIR}"\n'
-        f'WshShell.Run """{pythonw}"" ""{script}"" --watchdog", 0, False\n'
+        f'WshShell.Run """{pythonw}"" ""{script}""", 0, False\n'
     )
     SHORTCUT_VBS.write_text(vbs_content, encoding="utf-16")
     return SHORTCUT_VBS
+
+
+def is_autostart_enabled() -> bool:
+    """Return True if the Windows logon Startup VBScript is currently installed."""
+    return SHORTCUT_VBS.exists()
 
 
 def remove_autostart() -> bool:
