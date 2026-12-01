@@ -1,0 +1,15 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+psutil>=6.1.0
+mss>=9.0.2
+pillow>=11.0.0
+pycaw>=20240210
+comtypes>=1.4.8
+pyperclip>=1.9.0
+qrcode>=8.0
+python-multipart>=0.0.17
+httpx>=0.28.0
+pytest>=8.3.0
+sounddevice>=0.5.0
+numpy>=2.0.0
+websockets>=13.0

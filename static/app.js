@@ -1,0 +1,2484 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const savedSens = Number(localStorage.getItem("pc_panel_touch_sens") || "2.6");
+  const state = {
+    controlWs: null,
+    screenWs: null,
+    micWs: null,
+    audioCtx: null,
+    micGainNode: null,
+    micListening: false,
+    nextAudioTime: 0,
+    remoteLocked: false,
+    pcInputLocked: false,
+    isAdmin: false,
+    streaming: false,
+    userPausedStream: false,
+    currentRoot: "downloads",
+    currentPath: "",
+    allowShell: false,
+    muted: false,
+    lastBlobUrl: null,
+    remoteState: null,
+    touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.0, Math.min(5.0, savedSens)) : 2.6,
+    historyCpu: [],
+    historyRam: [],
+    lastNetSample: null,
+    downSpeedStr: "0 KB/s",
+    upSpeedStr: "0 KB/s",
+    lastTelemetry: null,
+    webhooksCount: 0,
+    latestWebhook: null,
+  };
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  let toastTimer = null;
+  function toast(msg, isError = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.borderColor = isError ? "#ef4444" : "#38bdf8";
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  const TOKEN_KEY = `pc_panel_token_${location.origin}`;
+  const SAVED_PCS_KEY = "pc_panel_saved_pcs";
+
+  function getSavedToken() {
+    try {
+      return localStorage.getItem(TOKEN_KEY) || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function saveToken(token) {
+    if (!token) return;
+    try {
+      localStorage.setItem(TOKEN_KEY, token);
+    } catch (_) {}
+  }
+
+  function clearSavedToken() {
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+    } catch (_) {}
+  }
+
+  function upsertSavedPcProfile(info) {
+    try {
+      const raw = localStorage.getItem(SAVED_PCS_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      const filtered = Array.isArray(list) ? list.filter((p) => p.origin !== location.origin) : [];
+      filtered.unshift({
+        origin: location.origin,
+        hostname: info.hostname || "Bilgisayar",
+        mac: info.mac || "",
+        ip: info.ip || location.hostname,
+        lastConnected: new Date().toLocaleString("tr-TR"),
+      });
+      localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(filtered.slice(0, 10)));
+    } catch (_) {}
+  }
+
+  function removeSavedPcProfile() {
+    clearSavedToken();
+    try {
+      const raw = localStorage.getItem(SAVED_PCS_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      const filtered = Array.isArray(list) ? list.filter((p) => p.origin !== location.origin) : [];
+      localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(filtered));
+    } catch (_) {}
+  }
+
+  async function api(url, opts = {}) {
+    const token = getSavedToken();
+    const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+    const baseHeaders = opts.body instanceof FormData ? {} : { "Content-Type": "application/json" };
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      ...opts,
+      headers: { ...baseHeaders, ...authHeaders, ...(opts.headers || {}) },
+    });
+    if (res.status === 401) {
+      clearSavedToken();
+      showAuth();
+      throw new Error("Oturum süresi doldu.");
+    }
+    const ct = res.headers.get("content-type") || "";
+    const data = ct.includes("application/json") ? await res.json() : await res.text();
+    if (!res.ok) {
+      throw new Error((data && data.detail) || "İstek başarısız");
+    }
+    return data;
+  }
+
+  function confirmAction(title, message) {
+    return new Promise((resolve) => {
+      $("modal-title").textContent = title;
+      $("modal-msg").textContent = message;
+      $("modal-backdrop").classList.remove("hidden");
+      const cleanup = (ok) => {
+        $("modal-backdrop").classList.add("hidden");
+        $("modal-confirm").onclick = null;
+        $("modal-cancel").onclick = null;
+        resolve(ok);
+      };
+      $("modal-confirm").onclick = () => cleanup(true);
+      $("modal-cancel").onclick = () => cleanup(false);
+    });
+  }
+
+  function formatUptime(secs) {
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    return (d ? `${d}g ` : "") + `${h}s ${m}dk`;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let i = 0;
+    let val = bytes;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function showAuth() {
+    $("auth-view").classList.remove("hidden");
+    $("app-view").classList.add("hidden");
+    setPseudoFullscreen(false);
+    document.body.classList.remove("desk-fullscreen");
+    if ($("deck-fs-btn")) {
+      $("deck-fs-btn").textContent = "⛶ Desk";
+      $("deck-fs-btn").classList.remove("btn-danger");
+      $("deck-fs-btn").classList.add("btn-primary");
+    }
+    if ($("voice-modal")) $("voice-modal").classList.add("hidden");
+    stopScreenStream();
+    stopMicStream();
+    if (state.controlWs) state.controlWs.close();
+    if (state.screenWs) state.screenWs.close();
+  }
+
+  function showApp() {
+    $("auth-view").classList.add("hidden");
+    $("app-view").classList.remove("hidden");
+    initAppData();
+  }
+
+  // Auth handlers
+  async function handleLogin() {
+    const pin = $("pin-input").value.trim();
+    if (!pin) return;
+    $("auth-error").classList.add("hidden");
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ pin }),
+      });
+      if (res.token) saveToken(res.token);
+      state.allowShell = !!res.allow_shell;
+      $("pin-input").value = "";
+      showApp();
+    } catch (err) {
+      $("auth-error").textContent = err.message;
+      $("auth-error").classList.remove("hidden");
+    }
+  }
+
+  $("login-btn").addEventListener("click", handleLogin);
+  $("pin-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleLogin();
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    clearSavedToken();
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    showAuth();
+  });
+
+  // Tabs
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(target).classList.add("active");
+      if (target === "tab-screen") {
+        if (!state.userPausedStream) startScreenStream();
+      } else if (state.streaming) {
+        stopScreenStream();
+      }
+      if (target === "tab-files") loadFiles();
+      if (target === "tab-apps") {
+        loadProcesses();
+        loadWindows();
+      }
+      window.dispatchEvent(new CustomEvent("sqnova:tab-change", { detail: { tabId: target } }));
+    });
+  });
+
+  // WebSockets
+  function wsUrl(path) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const token = getSavedToken();
+    const suffix = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${proto}//${location.host}${path}${suffix}`;
+  }
+
+  function connectControlWs() {
+    if (state.controlWs && state.controlWs.readyState <= 1) return;
+    const ws = new WebSocket(wsUrl("/ws/control"));
+    state.controlWs = ws;
+
+    ws.onopen = () => {
+      $("ws-dot").className = "dot online";
+      $("ws-status").textContent = "Bağlı";
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "telemetry") {
+          state.webhooksCount = Number(msg.webhooks_count || 0);
+          state.latestWebhook = msg.latest_webhook || null;
+          renderTelemetry(msg.system, msg.audio);
+          if (msg.control_lock) applyControlLockState(msg.control_lock);
+          if (msg.remote) renderRemoteState(msg.remote);
+        }
+      } catch (_) {}
+    };
+
+    ws.onclose = (ev) => {
+      $("ws-dot").className = "dot offline";
+      $("ws-status").textContent = "Koptu";
+      if (ev.code === 4401) {
+        showAuth();
+        return;
+      }
+      setTimeout(() => {
+        if (!$("app-view").classList.contains("hidden")) connectControlWs();
+      }, 2500);
+    };
+  }
+
+  function sendControl(payload) {
+    if (state.remoteLocked) {
+      toast("Kontrol kilitli (İzleme Modu)", true);
+      return true;
+    }
+    if (state.controlWs && state.controlWs.readyState === WebSocket.OPEN) {
+      state.controlWs.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  function applyControlLockState(lock) {
+    if (!lock) return;
+    state.remoteLocked = !!lock.remote_locked;
+    state.pcInputLocked = !!lock.pc_input_locked;
+    state.isAdmin = !!lock.is_admin;
+
+    const rBtn = $("btn-remote-lock");
+    rBtn.textContent = state.remoteLocked ? "🔓 Kontrolü Aç" : "🛡️ Kontrolü Kapat";
+    rBtn.classList.toggle("btn-danger", state.remoteLocked);
+
+    const sBtn = $("screen-lock-btn");
+    sBtn.textContent = state.remoteLocked ? "🔒 Kilitli" : "🔓 Kontrol Açık";
+    sBtn.classList.toggle("btn-danger", state.remoteLocked);
+
+    const pBtn = $("btn-pc-input-lock");
+    pBtn.textContent = state.pcInputLocked ? "🔓 PC Fare/Klavye Aç" : "⌨️ PC Fare/Klavye Kilitle";
+    pBtn.classList.toggle("btn-danger", state.pcInputLocked);
+
+    const notes = [];
+    if (state.remoteLocked) notes.push("Telefondan kontrol kilitli (Yalnızca İzleme Modu).");
+    if (state.pcInputLocked) notes.push("PC başındaki fiziksel fare/klavye devre dışı (telefondan açabilirsiniz).");
+    $("control-lock-note").textContent = notes.join(" ");
+  }
+
+  async function toggleRemoteLock() {
+    try {
+      const res = await api("/api/control-lock", {
+        method: "POST",
+        body: JSON.stringify({ remote_locked: !state.remoteLocked }),
+      });
+      applyControlLockState(res);
+      toast(res.remote_locked ? "Kontrol devre dışı (İzleme Modu)" : "Kontrol tekrar açıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function togglePcInputLock() {
+    try {
+      const res = await api("/api/control-lock", {
+        method: "POST",
+        body: JSON.stringify({ pc_input_locked: !state.pcInputLocked }),
+      });
+      applyControlLockState(res);
+      toast(res.pc_input_locked ? "PC fare/klavye kilitlendi" : "PC fare/klavye açıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("btn-remote-lock").addEventListener("click", toggleRemoteLock);
+  $("screen-lock-btn").addEventListener("click", toggleRemoteLock);
+  $("btn-pc-input-lock").addEventListener("click", togglePcInputLock);
+
+  function applyBarLevel(el, pct) {
+    if (!el) return;
+    el.classList.toggle("warn", pct >= 65 && pct < 85);
+    el.classList.toggle("danger", pct >= 85);
+  }
+
+  function formatSpeed(bytesPerSec) {
+    if (!bytesPerSec || bytesPerSec < 0) return "0 KB/s";
+    if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+
+  function renderSparkline(cpuArr, ramArr) {
+    const cpuLine = $("cpu-line");
+    const cpuArea = $("cpu-area");
+    const ramLine = $("ram-line");
+    const ramArea = $("ram-area");
+    if (!cpuLine || !ramLine || !cpuArr.length) return;
+
+    const buildCoords = (arr) => {
+      const w = 300;
+      const h = 90;
+      const pad = 4;
+      const n = arr.length;
+      if (n === 1) {
+        const y = h - pad - (Math.max(0, Math.min(100, arr[0])) / 100) * (h - pad * 2);
+        return {
+          points: `0,${y.toFixed(1)} ${w},${y.toFixed(1)}`,
+          area: `M0,${h} L0,${y.toFixed(1)} L${w},${y.toFixed(1)} L${w},${h} Z`,
+        };
+      }
+      const coords = arr.map((val, idx) => {
+        const x = (idx / (n - 1)) * w;
+        const clamped = Math.max(0, Math.min(100, Number(val) || 0));
+        const y = h - pad - (clamped / 100) * (h - pad * 2);
+        return [x.toFixed(1), y.toFixed(1)];
+      });
+      const points = coords.map(([x, y]) => `${x},${y}`).join(" ");
+      const area = `M0,${h} L${coords.map(([x, y]) => `${x},${y}`).join(" L")} L${w},${h} Z`;
+      return { points, area };
+    };
+
+    const c = buildCoords(cpuArr);
+    const r = buildCoords(ramArr);
+    cpuLine.setAttribute("points", c.points);
+    cpuArea.setAttribute("d", c.area);
+    ramLine.setAttribute("points", r.points);
+    ramArea.setAttribute("d", r.area);
+  }
+
+  function renderCoreChips(perCore) {
+    const grid = $("cpu-cores-grid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    (perCore || []).forEach((pct, idx) => {
+      const val = Math.round(Number(pct) || 0);
+      const chip = document.createElement("div");
+      chip.className = "core-chip";
+      const top = document.createElement("div");
+      top.className = "core-top";
+      const name = document.createElement("span");
+      name.className = "core-name";
+      name.textContent = `C${idx + 1}`;
+      const num = document.createElement("span");
+      num.className = "core-pct";
+      num.textContent = `${val}%`;
+      top.append(name, num);
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${Math.max(0, Math.min(100, val))}%`;
+      applyBarLevel(fill, val);
+      track.appendChild(fill);
+      chip.append(top, track);
+      grid.appendChild(chip);
+    });
+  }
+
+  function renderDisks(disks) {
+    const list = $("disks-list");
+    if (!list) return;
+    list.innerHTML = "";
+    (disks || []).forEach((d) => {
+      const row = document.createElement("div");
+      row.className = "disk-row";
+      const top = document.createElement("div");
+      top.className = "disk-top";
+      const title = document.createElement("strong");
+      title.textContent = `${d.mountpoint} (${d.used_gb} / ${d.total_gb} GB)`;
+      const right = document.createElement("span");
+      right.className = "muted";
+      right.textContent = `%${d.percent} • ${d.free_gb} GB boş`;
+      top.append(title, right);
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${Math.max(0, Math.min(100, d.percent))}%`;
+      applyBarLevel(fill, d.percent);
+      track.appendChild(fill);
+      row.append(top, track);
+      list.appendChild(row);
+    });
+  }
+
+  function renderTelemetry(sys, audio) {
+    if (!sys) return;
+    $("pc-name").textContent = sys.hostname || "Bilgisayar";
+    if ($("sys-os-badge") && sys.os) $("sys-os-badge").textContent = `🖥️ ${sys.os}`;
+
+    const cpuPct = Number(sys.cpu.percent) || 0;
+    $("cpu-val").textContent = `${cpuPct}%`;
+    $("cpu-bar").style.width = `${cpuPct}%`;
+    applyBarLevel($("cpu-bar"), cpuPct);
+    $("cpu-sub").textContent = `${sys.cpu.cores} çekirdek`;
+
+    const ramPct = Number(sys.memory.percent) || 0;
+    $("ram-val").textContent = `${ramPct}%`;
+    $("ram-bar").style.width = `${ramPct}%`;
+    applyBarLevel($("ram-bar"), ramPct);
+    $("ram-sub").textContent = `${sys.memory.used_gb} / ${sys.memory.total_gb} GB`;
+
+    if (sys.disks && sys.disks.length > 0) {
+      const d = sys.disks[0];
+      $("disk-val").textContent = `${d.percent}%`;
+      $("disk-bar").style.width = `${d.percent}%`;
+      applyBarLevel($("disk-bar"), Number(d.percent) || 0);
+      $("disk-sub").textContent = `${d.mountpoint} ${d.free_gb} GB boş`;
+    }
+
+    if (sys.battery) {
+      $("battery-val").textContent = `${sys.battery.percent}%`;
+      $("battery-bar").style.width = `${sys.battery.percent}%`;
+      $("battery-sub").textContent = sys.battery.plugged ? "Şarjda" : "Pilde";
+    } else {
+      $("battery-val").textContent = "AC";
+      $("battery-bar").style.width = "100%";
+      $("battery-sub").textContent = "Masaüstü / Priz";
+    }
+
+    $("uptime-val").textContent = `Açık kalma: ${formatUptime(sys.uptime_seconds)}`;
+
+    // Sparkline history (max 30 samples)
+    state.historyCpu.push(cpuPct);
+    state.historyRam.push(ramPct);
+    if (state.historyCpu.length > 30) state.historyCpu.shift();
+    if (state.historyRam.length > 30) state.historyRam.shift();
+    if ($("chart-cpu-now")) $("chart-cpu-now").textContent = `${cpuPct}%`;
+    if ($("chart-ram-now")) $("chart-ram-now").textContent = `${ramPct}%`;
+    renderSparkline(state.historyCpu, state.historyRam);
+
+    // Live network speeds & totals
+    if (sys.network) {
+      const nowMs = performance.now();
+      if (state.lastNetSample) {
+        const dtSec = Math.max(0.2, (nowMs - state.lastNetSample.ts) / 1000);
+        const downSpeed = (sys.network.bytes_recv - state.lastNetSample.recv) / dtSec;
+        const upSpeed = (sys.network.bytes_sent - state.lastNetSample.sent) / dtSec;
+        state.downSpeedStr = formatSpeed(downSpeed);
+        state.upSpeedStr = formatSpeed(upSpeed);
+        if ($("net-down-val")) $("net-down-val").textContent = state.downSpeedStr;
+        if ($("net-up-val")) $("net-up-val").textContent = state.upSpeedStr;
+      }
+      state.lastNetSample = { recv: sys.network.bytes_recv, sent: sys.network.bytes_sent, ts: nowMs };
+      const netTotals = $("net-totals");
+      if (netTotals) {
+        netTotals.innerHTML = `<span>Toplam Alınan: ${formatBytes(sys.network.bytes_recv)}</span><span>Toplam Gönderilen: ${formatBytes(sys.network.bytes_sent)}</span>`;
+      }
+    }
+
+    renderCoreChips(sys.cpu.per_core);
+    renderDisks(sys.disks);
+
+    const ipList = $("ip-list");
+    ipList.innerHTML = "";
+    (sys.addresses || []).forEach((addr) => {
+      const item = document.createElement("div");
+      item.className = "list-item";
+      const main = document.createElement("div");
+      main.className = "list-item-main";
+      const title = document.createElement("div");
+      title.className = "list-item-title";
+      title.textContent = addr.ip;
+      const sub = document.createElement("div");
+      sub.className = "list-item-sub";
+      sub.textContent = addr.interface;
+      main.append(title, sub);
+      const portSpan = document.createElement("span");
+      portSpan.className = "muted";
+      portSpan.textContent = `:${location.port || (location.protocol === "https:" ? 443 : 80)}`;
+      item.append(main, portSpan);
+      ipList.appendChild(item);
+    });
+
+    if (audio) {
+      state.muted = !!audio.muted;
+      $("vol-slider").value = audio.volume;
+      $("vol-label").textContent = audio.muted ? `${audio.volume}% (Sessiz)` : `${audio.volume}%`;
+      $("mute-btn").textContent = audio.muted ? "🔊 Sesi Aç" : "🔇 Sessiz";
+      if ($("overview-vol-badge")) {
+        $("overview-vol-badge").textContent = audio.muted ? "Sessiz" : `${audio.volume}%`;
+      }
+    }
+
+    if ($("gpu-badge-val")) {
+      const g = sys.gpu;
+      $("gpu-badge-val").textContent = g && g.available ? `${g.util_percent}% • ${g.temp_c}°C` : "Yok";
+    }
+    if ($("ping-badge-val")) {
+      const p = sys.ping;
+      $("ping-badge-val").textContent = p && p.ok && p.ms !== null ? `${p.ms} ms` : "-- ms";
+    }
+
+    state.lastTelemetry = {
+      system: sys,
+      audio,
+      downSpeed: state.downSpeedStr,
+      upSpeed: state.upSpeedStr,
+      webhooksCount: state.webhooksCount,
+      latestWebhook: state.latestWebhook,
+    };
+    window.dispatchEvent(new CustomEvent("sqnova:telemetry", { detail: state.lastTelemetry }));
+  }
+
+  // Screen streaming (with iOS Safari typed Blob, frame-ACK pacing & HTTP fallback)
+  const QUALITY_PRESETS = {
+    mobile: { quality: 42, width: 854 },
+    balanced: { quality: 55, width: 1100 },
+    high: { quality: 70, width: 1440 },
+  };
+
+  function isRemoteOrigin() {
+    const h = (location.hostname || "").toLowerCase();
+    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") return false;
+    if (h.startsWith("192.168.") || h.startsWith("10.")) return false;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return false;
+    return true;
+  }
+
+  function getActiveStreamPreset() {
+    const key = ($("quality-select") && $("quality-select").value) || "balanced";
+    return QUALITY_PRESETS[key] || QUALITY_PRESETS.balanced;
+  }
+
+  if (isRemoteOrigin()) {
+    if ($("quality-select")) $("quality-select").value = "mobile";
+    if ($("fps-select")) $("fps-select").value = "5";
+  }
+
+  let screenWatchdogTimer = null;
+  let httpFallbackActive = false;
+  let httpFallbackTimer = null;
+
+  function stopHttpScreenFallback() {
+    clearTimeout(screenWatchdogTimer);
+    screenWatchdogTimer = null;
+    clearTimeout(httpFallbackTimer);
+    httpFallbackTimer = null;
+    httpFallbackActive = false;
+  }
+
+  function renderScreenBlob(blob) {
+    const url = URL.createObjectURL(blob);
+    const img = $("screen-img");
+    const ackFrame = () => {
+      if (state.lastBlobUrl && state.lastBlobUrl !== url) {
+        URL.revokeObjectURL(state.lastBlobUrl);
+      }
+      state.lastBlobUrl = url;
+      if (state.screenWs && state.screenWs.readyState === WebSocket.OPEN && state.streaming) {
+        try {
+          state.screenWs.send(JSON.stringify({ type: "ack" }));
+        } catch (_) {}
+      }
+    };
+    img.onload = ackFrame;
+    img.onerror = ackFrame;
+    img.src = url;
+    img.classList.remove("hidden");
+    $("screen-placeholder").classList.add("hidden");
+  }
+
+  async function runHttpFallbackLoop() {
+    if (!state.streaming || !httpFallbackActive) return;
+    const mon = Number($("monitor-select").value || 1);
+    const fps = Math.max(1, Math.min(4, Number($("fps-select").value || 5)));
+    const preset = getActiveStreamPreset();
+    const token = getSavedToken();
+    try {
+      const res = await fetch(
+        `/api/screen.jpg?monitor=${mon}&quality=${preset.quality}&width=${preset.width}&t=${Date.now()}`,
+        {
+          credentials: "same-origin",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+      if (res.ok && state.streaming && httpFallbackActive) {
+        const rawBlob = await res.blob();
+        const typedBlob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: "image/jpeg" });
+        renderScreenBlob(typedBlob);
+      } else if (res.status === 503) {
+        const errData = await res.json().catch(() => null);
+        if (errData && errData.detail) {
+          $("screen-img").classList.add("hidden");
+          $("screen-placeholder").textContent = errData.detail;
+          $("screen-placeholder").classList.remove("hidden");
+        }
+      }
+    } catch (_) {}
+
+    if (state.streaming && httpFallbackActive) {
+      httpFallbackTimer = setTimeout(runHttpFallbackLoop, Math.round(1000 / fps));
+    }
+  }
+
+  function startHttpScreenFallback() {
+    if (!state.streaming || httpFallbackActive) return;
+    httpFallbackActive = true;
+    runHttpFallbackLoop();
+  }
+
+  function armScreenWatchdog() {
+    clearTimeout(screenWatchdogTimer);
+    screenWatchdogTimer = setTimeout(() => {
+      if (state.streaming) startHttpScreenFallback();
+    }, 4000);
+  }
+
+  function connectScreenWs() {
+    if (state.screenWs && state.screenWs.readyState <= 1) return;
+    const ws = new WebSocket(wsUrl("/ws/screen"));
+    ws.binaryType = "arraybuffer";
+    state.screenWs = ws;
+
+    ws.onopen = () => {
+      if (state.streaming) pushScreenSettings(true);
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        stopHttpScreenFallback();
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.error) {
+            $("screen-img").classList.add("hidden");
+            $("screen-placeholder").textContent = msg.error;
+            $("screen-placeholder").classList.remove("hidden");
+          }
+        } catch (_) {}
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        stopHttpScreenFallback();
+        renderScreenBlob(new Blob([ev.data], { type: "image/jpeg" }));
+      } else if (ev.data instanceof Blob) {
+        stopHttpScreenFallback();
+        const typed = ev.data.type ? ev.data : new Blob([ev.data], { type: "image/jpeg" });
+        renderScreenBlob(typed);
+      }
+    };
+
+    ws.onclose = (ev) => {
+      state.screenWs = null;
+      if (ev.code === 4401) {
+        stopScreenStream();
+        showAuth();
+        return;
+      }
+      if (state.streaming && !$("app-view").classList.contains("hidden")) {
+        startHttpScreenFallback();
+        setTimeout(() => {
+          if (state.streaming) connectScreenWs();
+        }, 1500);
+      }
+    };
+  }
+
+  function pushScreenSettings(active) {
+    const preset = getActiveStreamPreset();
+    if (state.screenWs && state.screenWs.readyState === WebSocket.OPEN) {
+      state.screenWs.send(
+        JSON.stringify({
+          active,
+          monitor: Number($("monitor-select").value || 1),
+          fps: Number($("fps-select").value || 10),
+          quality: preset.quality,
+          width: preset.width,
+          use_ack: true,
+        })
+      );
+    }
+  }
+
+  function updateStreamBadge() {
+    const badge = $("live-fps-badge");
+    if (!badge) return;
+    if (state.streaming) {
+      badge.textContent = `${$("fps-select").value || 10} FPS`;
+    } else {
+      badge.textContent = "Duraklatıldı";
+    }
+  }
+
+  function startScreenStream() {
+    state.streaming = true;
+    $("stream-toggle").textContent = "⏸️ Durdur";
+    $("stream-toggle").classList.remove("btn-primary");
+    $("stream-toggle").classList.add("btn-danger");
+    updateStreamBadge();
+    armScreenWatchdog();
+    connectScreenWs();
+    pushScreenSettings(true);
+  }
+
+  function stopScreenStream() {
+    state.streaming = false;
+    stopHttpScreenFallback();
+    $("stream-toggle").textContent = "▶️ Başlat";
+    $("stream-toggle").classList.add("btn-primary");
+    $("stream-toggle").classList.remove("btn-danger");
+    updateStreamBadge();
+    pushScreenSettings(false);
+  }
+
+  if ($("screen-settings-toggle")) {
+    $("screen-settings-toggle").addEventListener("click", () => {
+      const panel = $("screen-settings-panel");
+      if (!panel) return;
+      const isHidden = panel.classList.toggle("hidden");
+      $("screen-settings-toggle").classList.toggle("btn-primary", !isHidden);
+    });
+  }
+
+  document.querySelectorAll("[data-live-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.livePanel;
+      document.querySelectorAll("[data-live-panel]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["live-panel-pad", "live-panel-kbd", "live-panel-quick"].forEach((id) => {
+        const el = $(id);
+        if (el) el.classList.toggle("active", id === targetId);
+      });
+    });
+  });
+
+  document.querySelectorAll("[data-detail-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.detailPanel;
+      document.querySelectorAll("[data-detail-panel]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["detail-chart", "detail-cores", "detail-disks", "detail-net"].forEach((id) => {
+        const el = $(id);
+        if (el) el.classList.toggle("active", id === targetId);
+      });
+    });
+  });
+
+  function bindSubTabs(attr, panels, onSelect) {
+    document.querySelectorAll(`[${attr}]`).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = btn.getAttribute(attr);
+        document.querySelectorAll(`[${attr}]`).forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        panels.forEach((id) => {
+          const el = $(id);
+          if (el) el.classList.toggle("active", id === targetId);
+        });
+        if (onSelect) onSelect(targetId);
+      });
+    });
+  }
+
+  bindSubTabs("data-media-panel", ["media-panel-remote", "media-panel-audio", "media-panel-power"]);
+  bindSubTabs("data-files-panel", ["files-panel-mgr", "files-panel-clip"]);
+  bindSubTabs("data-apps-panel", ["apps-panel-apps", "apps-panel-wins", "apps-panel-procs", "apps-panel-shell"], (id) => {
+    if (id === "apps-panel-wins") loadWindows();
+    if (id === "apps-panel-procs") loadProcesses();
+  });
+
+  $("stream-toggle").addEventListener("click", () => {
+    if (state.streaming) {
+      state.userPausedStream = true;
+      stopScreenStream();
+    } else {
+      state.userPausedStream = false;
+      startScreenStream();
+    }
+  });
+
+  let fsToolbarTimer = null;
+
+  function setFsToolbarOpen(open) {
+    $("fs-toolbar").classList.toggle("hidden", !open);
+    $("fs-fab").classList.toggle("open", open);
+    clearTimeout(fsToolbarTimer);
+    if (open) {
+      fsToolbarTimer = setTimeout(() => {
+        if ($("fs-kbd-bar").classList.contains("hidden")) {
+          $("fs-toolbar").classList.add("hidden");
+          $("fs-fab").classList.remove("open");
+        }
+      }, 4500);
+    }
+  }
+
+  function setPseudoFullscreen(enabled) {
+    $("screen-box").classList.toggle("pseudo-fullscreen", enabled);
+    $("fs-fab").classList.toggle("hidden", !enabled);
+    setFsToolbarOpen(false);
+    if (!enabled) {
+      $("fs-kbd-bar").classList.add("hidden");
+    }
+  }
+
+  $("fs-fab").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isHidden = $("fs-toolbar").classList.contains("hidden");
+    setFsToolbarOpen(isHidden);
+  });
+
+  $("fs-fab").addEventListener("touchstart", (e) => e.stopPropagation());
+
+  function syncTapModeButtons(mode) {
+    $("tap-mode-select").value = mode;
+    $("fs-mode-left").classList.toggle("active", mode === "left");
+    $("fs-mode-double").classList.toggle("active", mode === "double");
+    $("fs-mode-right").classList.toggle("active", mode === "right");
+  }
+
+  $("tap-mode-select").addEventListener("change", (e) => syncTapModeButtons(e.target.value));
+  $("fs-mode-left").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("left"); setFsToolbarOpen(true); });
+  $("fs-mode-double").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("double"); setFsToolbarOpen(true); });
+  $("fs-mode-right").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("right"); setFsToolbarOpen(true); });
+
+  $("fs-kbd-toggle").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("fs-kbd-bar").classList.toggle("hidden");
+    if (!$("fs-kbd-bar").classList.contains("hidden")) {
+      setFsToolbarOpen(true);
+      $("fs-type-input").focus();
+    }
+  });
+
+  async function sendFsTypedText() {
+    const text = $("fs-type-input").value;
+    if (!text) return;
+    if (!sendControl({ type: "type_text", text })) {
+      await api("/api/input/key", { method: "POST", body: JSON.stringify({ text }) }).catch((e) => toast(e.message, true));
+    }
+    $("fs-type-input").value = "";
+  }
+
+  $("fs-type-send").addEventListener("click", (e) => { e.stopPropagation(); sendFsTypedText(); });
+  $("fs-type-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendFsTypedText();
+  });
+  $("fs-kbd-bar").addEventListener("click", (e) => e.stopPropagation());
+  $("fs-kbd-bar").addEventListener("touchstart", (e) => e.stopPropagation());
+
+  $("fullscreen-btn").addEventListener("click", () => {
+    setPseudoFullscreen(true);
+  });
+
+  $("fs-exit-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    setPseudoFullscreen(false);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if ($("app-view").classList.contains("hidden")) return;
+    const onScreenTab = $("tab-screen").classList.contains("active");
+    if (document.hidden && state.streaming) {
+      stopScreenStream();
+    } else if (!document.hidden && onScreenTab && !state.userPausedStream) {
+      startScreenStream();
+    }
+  });
+
+  $("monitor-select").addEventListener("change", () => {
+    if (state.streaming) pushScreenSettings(true);
+  });
+  $("fps-select").addEventListener("change", () => {
+    updateStreamBadge();
+    if (state.streaming) pushScreenSettings(true);
+  });
+  if ($("quality-select")) {
+    $("quality-select").addEventListener("change", () => {
+      if (state.streaming) pushScreenSettings(true);
+    });
+  }
+
+  async function captureSingleShot() {
+    const mon = Number($("monitor-select").value || 1);
+    const token = getSavedToken();
+    const res = await fetch(`/api/screen.jpg?monitor=${mon}&quality=75&width=1280&t=${Date.now()}`, {
+      credentials: "same-origin",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      toast("Ekran görüntüsü alınamadı", true);
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const img = $("screen-img");
+    img.onload = () => {
+      if (state.lastBlobUrl) URL.revokeObjectURL(state.lastBlobUrl);
+      state.lastBlobUrl = url;
+    };
+    img.src = url;
+    img.classList.remove("hidden");
+    $("screen-placeholder").classList.add("hidden");
+  }
+
+  $("single-shot-btn").addEventListener("click", captureSingleShot);
+  $("download-shot-btn").addEventListener("click", async () => {
+    const mon = Number($("monitor-select").value || 1);
+    const token = getSavedToken();
+    try {
+      const res = await fetch(`/api/screen.jpg?monitor=${mon}&quality=90&width=1920&t=${Date.now()}`, {
+        credentials: "same-origin",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error("Görüntü alınamadı");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `pc-ekran-${Date.now()}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("Ekran görüntüsü indirildi");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  $("btn-quick-shot").addEventListener("click", () => {
+    document.querySelector('.nav-btn[data-tab="tab-screen"]').click();
+    captureSingleShot();
+  });
+
+  // Tap, long-press, and 2-finger scroll directly on the live screen
+  const screenImg = $("screen-img");
+  let screenTouchStart = null;
+  let screenTwoFingerY = null;
+  let screenTwoFingerTap = false;
+  let screenLongPressTimer = null;
+  let screenLongPressed = false;
+  let lastScreenTouchAt = 0;
+
+  function showTapRipple(clientX, clientY) {
+    const box = $("screen-box");
+    const boxRect = box.getBoundingClientRect();
+    const dot = document.createElement("div");
+    dot.className = "tap-ripple";
+    dot.style.left = `${clientX - boxRect.left}px`;
+    dot.style.top = `${clientY - boxRect.top}px`;
+    box.appendChild(dot);
+    setTimeout(() => dot.remove(), 460);
+  }
+
+  function triggerScreenTap(clientX, clientY, overrideButton = null, overrideDouble = null) {
+    if (state.remoteLocked) {
+      toast("Kontrol devre dışı (İzleme Modu)", true);
+      return;
+    }
+    const rect = screenImg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const mode = $("tap-mode-select").value;
+    const button = overrideButton || (mode === "right" ? "right" : "left");
+    const double = overrideDouble !== null ? overrideDouble : mode === "double";
+    const monitor = Number($("monitor-select").value || 1);
+
+    showTapRipple(clientX, clientY);
+    if (!sendControl({ type: "tap_screen", nx, ny, monitor, button, double })) {
+      api("/api/input/mouse", {
+        method: "POST",
+        body: JSON.stringify({ action: "tap", nx, ny, monitor, button, double }),
+      }).catch((err) => toast(err.message, true));
+    }
+  }
+
+  screenImg.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    lastScreenTouchAt = Date.now();
+    clearTimeout(screenLongPressTimer);
+    screenLongPressed = false;
+
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      screenTouchStart = { x: t.clientX, y: t.clientY, moved: false };
+      screenTwoFingerTap = false;
+      screenLongPressTimer = setTimeout(() => {
+        if (screenTouchStart && !screenTouchStart.moved) {
+          screenLongPressed = true;
+          triggerScreenTap(t.clientX, t.clientY, "right", false);
+        }
+      }, 450);
+    } else if (e.touches.length === 2) {
+      screenTouchStart = null;
+      screenTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      screenTwoFingerTap = true;
+    } else if (e.touches.length === 3 && $("screen-box").classList.contains("pseudo-fullscreen")) {
+      screenTouchStart = null;
+      screenTwoFingerTap = false;
+      setPseudoFullscreen(false);
+    }
+  }, { passive: false });
+
+  screenImg.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    if (e.touches.length === 1 && screenTouchStart) {
+      const t = e.touches[0];
+      const dx = t.clientX - screenTouchStart.x;
+      const dy = t.clientY - screenTouchStart.y;
+      if (Math.hypot(dx, dy) > 10) {
+        screenTouchStart.moved = true;
+        clearTimeout(screenLongPressTimer);
+      }
+    } else if (e.touches.length === 2 && screenTwoFingerY !== null) {
+      const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const dy = curY - screenTwoFingerY;
+      if (Math.abs(dy) > 8) {
+        screenTwoFingerTap = false;
+        sendControl({ type: "mouse_scroll", delta: Math.round(dy * -5) });
+        screenTwoFingerY = curY;
+      }
+    }
+  }, { passive: false });
+
+  screenImg.addEventListener("touchend", (e) => {
+    e.preventDefault();
+    lastScreenTouchAt = Date.now();
+    clearTimeout(screenLongPressTimer);
+
+    if (screenTwoFingerTap && e.touches.length === 0) {
+      const t = e.changedTouches[0];
+      triggerScreenTap(t.clientX, t.clientY, "right", false);
+      screenTwoFingerTap = false;
+    } else if (screenTouchStart && !screenTouchStart.moved && !screenLongPressed && e.changedTouches.length === 1) {
+      const t = e.changedTouches[0];
+      triggerScreenTap(t.clientX, t.clientY);
+    }
+    if (e.touches.length === 0) {
+      screenTouchStart = null;
+      screenTwoFingerY = null;
+    }
+  }, { passive: false });
+
+  screenImg.addEventListener("click", (e) => {
+    if (Date.now() - lastScreenTouchAt < 500) return;
+    triggerScreenTap(e.clientX, e.clientY);
+  });
+
+  // High-responsiveness touchpad engine (RAF coalescing + sub-pixel remainder + velocity curve)
+  function syncTouchSensButtons() {
+    const btns = document.querySelectorAll("[data-sens]");
+    let bestBtn = null;
+    let bestDiff = Infinity;
+    btns.forEach((btn) => {
+      btn.classList.remove("active");
+      const diff = Math.abs(Number(btn.dataset.sens) - state.touchSensitivity);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestBtn = btn;
+      }
+    });
+    if (bestBtn) bestBtn.classList.add("active");
+  }
+
+  document.querySelectorAll("[data-sens]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.touchSensitivity = Number(btn.dataset.sens) || 2.6;
+      try {
+        localStorage.setItem("pc_panel_touch_sens", String(state.touchSensitivity));
+      } catch (_) {}
+      syncTouchSensButtons();
+    });
+  });
+  syncTouchSensButtons();
+
+  const pad = $("touchpad");
+  let lastTouch = null;
+  let touchStartPos = null;
+  let totalDist = 0;
+  let touchMoved = false;
+  let lastTwoFingerY = null;
+  let twoFingerTap = false;
+  let remX = 0;
+  let remY = 0;
+  let pendingScroll = 0;
+  let padRafId = null;
+
+  function flushPadMotion(force = false) {
+    padRafId = null;
+    if (!force && state.controlWs && state.controlWs.bufferedAmount > 4096) {
+      padRafId = requestAnimationFrame(() => flushPadMotion(false));
+      return;
+    }
+
+    const sendDx = Math.trunc(remX);
+    const sendDy = Math.trunc(remY);
+    if (sendDx !== 0 || sendDy !== 0) {
+      remX -= sendDx;
+      remY -= sendDy;
+      sendControl({ type: "mouse_move", dx: sendDx, dy: sendDy });
+    }
+
+    const sendScroll = Math.trunc(pendingScroll);
+    if (Math.abs(sendScroll) >= 20) {
+      pendingScroll -= sendScroll;
+      sendControl({ type: "mouse_scroll", delta: sendScroll });
+    }
+  }
+
+  function schedulePadFlush() {
+    if (padRafId === null) {
+      padRafId = requestAnimationFrame(() => flushPadMotion(false));
+    }
+  }
+
+  pad.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    pad.classList.add("touching");
+    const now = performance.now();
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      lastTouch = { x: t.clientX, y: t.clientY, t: now };
+      touchStartPos = { x: t.clientX, y: t.clientY, t: now };
+      totalDist = 0;
+      touchMoved = false;
+      twoFingerTap = false;
+    } else if (e.touches.length === 2) {
+      lastTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      twoFingerTap = true;
+      touchMoved = true;
+      lastTouch = null;
+    }
+  }, { passive: false });
+
+  pad.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    const now = performance.now();
+    if (e.touches.length === 1 && lastTouch) {
+      const t = e.touches[0];
+      const rawDx = t.clientX - lastTouch.x;
+      const rawDy = t.clientY - lastTouch.y;
+      const dt = Math.max(4, Math.min(80, now - lastTouch.t));
+      const dist = Math.hypot(rawDx, rawDy);
+      if (dist > 0) {
+        const vel = dist / dt; // px per ms
+        const accel = 1 + Math.min(2.2, vel * 1.45);
+        const gain = state.touchSensitivity * accel;
+        remX += rawDx * gain;
+        remY += rawDy * gain;
+        totalDist += dist;
+        if (totalDist > 7) touchMoved = true;
+        lastTouch = { x: t.clientX, y: t.clientY, t: now };
+        schedulePadFlush();
+      }
+    } else if (e.touches.length === 2 && lastTwoFingerY !== null) {
+      const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const dy = curY - lastTwoFingerY;
+      if (Math.abs(dy) > 2) {
+        if (Math.abs(dy) > 6) twoFingerTap = false;
+        pendingScroll += dy * -6;
+        lastTwoFingerY = curY;
+        schedulePadFlush();
+      }
+    }
+  }, { passive: false });
+
+  function finishPadTouch(e) {
+    if (padRafId !== null) {
+      cancelAnimationFrame(padRafId);
+      padRafId = null;
+    }
+    flushPadMotion(true);
+
+    if (e.type === "touchend") {
+      const elapsed = touchStartPos ? performance.now() - touchStartPos.t : 999;
+      if (!touchMoved && e.changedTouches.length === 1 && elapsed < 260) {
+        sendControl({ type: "mouse_click", button: "left", double: false });
+      } else if (twoFingerTap && e.touches.length === 0) {
+        sendControl({ type: "mouse_click", button: "right", double: false });
+        twoFingerTap = false;
+      }
+    }
+
+    if (e.touches.length === 0) {
+      pad.classList.remove("touching");
+      lastTouch = null;
+      touchStartPos = null;
+      lastTwoFingerY = null;
+      remX = 0;
+      remY = 0;
+      pendingScroll = 0;
+    }
+  }
+
+  pad.addEventListener("touchend", finishPadTouch);
+  pad.addEventListener("touchcancel", finishPadTouch);
+
+  document.querySelectorAll("[data-click]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const button = btn.dataset.click;
+      if (!sendControl({ type: "mouse_click", button, double: false })) {
+        api("/api/input/mouse", { method: "POST", body: JSON.stringify({ action: "click", button }) });
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-scroll]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const delta = Number(btn.dataset.scroll);
+      if (!sendControl({ type: "mouse_scroll", delta })) {
+        api("/api/input/mouse", { method: "POST", body: JSON.stringify({ action: "scroll", delta }) });
+      }
+    });
+  });
+
+  // Keyboard
+  async function sendTypedText() {
+    const text = $("type-input").value;
+    if (!text) return;
+    if (!sendControl({ type: "type_text", text })) {
+      await api("/api/input/key", { method: "POST", body: JSON.stringify({ text }) });
+    }
+    $("type-input").value = "";
+    toast("Metin gönderildi");
+  }
+
+  $("type-send-btn").addEventListener("click", sendTypedText);
+  $("type-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendTypedText();
+  });
+
+  document.querySelectorAll("[data-combo]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const combo = btn.dataset.combo;
+      if (!sendControl({ type: "key_combo", combo })) {
+        await api("/api/input/key", { method: "POST", body: JSON.stringify({ combo }) }).catch((e) => toast(e.message, true));
+      }
+    });
+  });
+
+  // Audio & Media
+  let volDebounce = null;
+  $("vol-slider").addEventListener("input", (e) => {
+    const level = Number(e.target.value);
+    $("vol-label").textContent = `${level}%`;
+    clearTimeout(volDebounce);
+    volDebounce = setTimeout(() => {
+      api("/api/audio/volume", { method: "POST", body: JSON.stringify({ level }) }).catch((err) => toast(err.message, true));
+    }, 80);
+  });
+
+  async function toggleMuteNow() {
+    try {
+      const res = await api("/api/audio/mute", { method: "POST", body: JSON.stringify({ muted: null }) });
+      state.muted = res.muted;
+      $("vol-label").textContent = res.muted ? `${res.volume}% (Sessiz)` : `${res.volume}%`;
+      $("mute-btn").textContent = res.muted ? "🔊 Sesi Aç" : "🔇 Sessiz";
+      toast(res.muted ? "Ses kapatıldı" : "Ses açıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("mute-btn").addEventListener("click", toggleMuteNow);
+  $("btn-quick-mute").addEventListener("click", toggleMuteNow);
+
+  // Live Microphone Audio Streaming (Web Audio API PCM16 16kHz)
+  function updateMicButtons() {
+    const active = state.micListening;
+    $("mic-toggle-btn").textContent = active ? "🔇 Durdur" : "🎙️ Dinle";
+    $("mic-toggle-btn").classList.toggle("btn-danger", active);
+    $("mic-toggle-btn").classList.toggle("btn-primary", !active);
+    $("screen-mic-btn").textContent = active ? "🔊 Dinleniyor" : "🎙️ Dinle";
+    $("screen-mic-btn").classList.toggle("btn-danger", active);
+    $("mic-status").textContent = active ? "Canlı Dinleniyor" : "Kapalı";
+    if (!active) $("mic-vu-bar").style.width = "0%";
+  }
+
+  function stopMicStream() {
+    state.micListening = false;
+    if (state.micWs) {
+      try { state.micWs.close(); } catch (_) {}
+      state.micWs = null;
+    }
+    if (state.audioCtx) {
+      try { state.audioCtx.close(); } catch (_) {}
+      state.audioCtx = null;
+    }
+    state.micGainNode = null;
+    state.nextAudioTime = 0;
+    updateMicButtons();
+  }
+
+  async function startMicStream() {
+    stopMicStream();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      toast("Bu tarayıcı canlı ses çalmayı desteklemiyor", true);
+      return;
+    }
+
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") await ctx.resume();
+    const gainNode = ctx.createGain();
+    gainNode.gain.value = Number($("mic-gain-slider").value || 1.5);
+    gainNode.connect(ctx.destination);
+
+    state.audioCtx = ctx;
+    state.micGainNode = gainNode;
+    state.nextAudioTime = ctx.currentTime + 0.06;
+    state.micListening = true;
+    updateMicButtons();
+
+    let srcRate = 16000;
+    const devVal = $("mic-select").value;
+    const base = wsUrl("/ws/audio-in");
+    const sep = base.includes("?") ? "&" : "?";
+    const url = devVal !== "" ? `${base}${sep}device=${encodeURIComponent(devVal)}` : base;
+
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    state.micWs = ws;
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "audio_format" && msg.samplerate) {
+            srcRate = Number(msg.samplerate);
+          } else if (msg.type === "error") {
+            toast(msg.error || "Mikrofon hatası", true);
+            stopMicStream();
+          }
+        } catch (_) {}
+        return;
+      }
+      if (!(ev.data instanceof ArrayBuffer) || !state.audioCtx || !state.micGainNode) return;
+      const int16 = new Int16Array(ev.data);
+      if (!int16.length) return;
+
+      const float32 = new Float32Array(int16.length);
+      let peak = 0;
+      for (let i = 0; i < int16.length; i++) {
+        const s = int16[i] / 32768.0;
+        float32[i] = s;
+        const abs = s < 0 ? -s : s;
+        if (abs > peak) peak = abs;
+      }
+      $("mic-vu-bar").style.width = `${Math.min(100, Math.round(peak * 180))}%`;
+
+      const audioBuf = state.audioCtx.createBuffer(1, float32.length, srcRate);
+      audioBuf.getChannelData(0).set(float32);
+      const source = state.audioCtx.createBufferSource();
+      source.buffer = audioBuf;
+      source.connect(state.micGainNode);
+
+      const now = state.audioCtx.currentTime;
+      if (state.nextAudioTime < now || state.nextAudioTime - now > 0.5) {
+        state.nextAudioTime = now + 0.05;
+      }
+      source.start(state.nextAudioTime);
+      state.nextAudioTime += audioBuf.duration;
+    };
+
+    ws.onclose = () => {
+      if (state.micListening) {
+        stopMicStream();
+      }
+    };
+  }
+
+  async function toggleMicStream() {
+    if (state.micListening) stopMicStream();
+    else await startMicStream();
+  }
+
+  $("mic-toggle-btn").addEventListener("click", toggleMicStream);
+  $("screen-mic-btn").addEventListener("click", toggleMicStream);
+  $("mic-gain-slider").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    $("mic-gain-label").textContent = `${val}x`;
+    if (state.micGainNode) state.micGainNode.gain.value = val;
+  });
+
+  async function loadAudioInputs() {
+    try {
+      const res = await api("/api/audio/inputs");
+      const sel = $("mic-select");
+      sel.innerHTML = "";
+      if (!res.devices || !res.devices.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Mikrofon bulunamadı";
+        sel.appendChild(opt);
+        return;
+      }
+      res.devices.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.index;
+        opt.textContent = d.name;
+        sel.appendChild(opt);
+      });
+      if (res.default_index !== null && res.default_index !== undefined) {
+        sel.value = String(res.default_index);
+      }
+    } catch (_) {}
+  }
+
+  // Screen Brightness (if supported)
+  let brightDebounce = null;
+  $("brightness-slider").addEventListener("input", (e) => {
+    const level = Number(e.target.value);
+    $("brightness-label").textContent = `${level}%`;
+    clearTimeout(brightDebounce);
+    brightDebounce = setTimeout(() => {
+      api("/api/brightness", { method: "POST", body: JSON.stringify({ level }) }).catch((err) => toast(err.message, true));
+    }, 100);
+  });
+
+  async function loadBrightness() {
+    try {
+      const res = await api("/api/brightness");
+      if (res.supported) {
+        $("brightness-card").classList.remove("hidden");
+        $("brightness-slider").value = res.brightness;
+        $("brightness-label").textContent = `${res.brightness}%`;
+      }
+    } catch (_) {}
+  }
+
+  // On-Screen Alerts & TTS
+  async function dispatchAlert(messageText) {
+    const message = (messageText || $("alert-message").value).trim();
+    if (!message) {
+      toast("Lütfen bir mesaj yazın", true);
+      return;
+    }
+    const title = $("alert-title").value.trim() || "Telefon Mesajı";
+    const mode = $("alert-mode").value;
+    const level = $("alert-level").value;
+    const beep = $("alert-beep").checked;
+    const speak = $("alert-speak").checked;
+    try {
+      await api("/api/alert", {
+        method: "POST",
+        body: JSON.stringify({ message, title, mode, level, beep, speak }),
+      });
+      if (!messageText) $("alert-message").value = "";
+      toast("Mesaj PC ekranına gönderildi");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("alert-send-btn").addEventListener("click", () => dispatchAlert(""));
+  document.querySelectorAll("[data-quick-alert]").forEach((btn) => {
+    btn.addEventListener("click", () => dispatchAlert(btn.dataset.quickAlert));
+  });
+
+  document.querySelectorAll("[data-media]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/media/${btn.dataset.media}`, { method: "POST" });
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  // YouTube Search & Media Quick Launchers
+  async function searchYoutubeNow() {
+    const query = $("yt-search-input").value.trim();
+    if (!query) return;
+    try {
+      await api("/api/youtube/search", { method: "POST", body: JSON.stringify({ query }) });
+      $("yt-search-input").value = "";
+      toast("YouTube'da arandı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("yt-search-btn").addEventListener("click", searchYoutubeNow);
+  $("yt-search-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") searchYoutubeNow();
+  });
+
+  document.querySelectorAll("[data-launch-app]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/apps/${encodeURIComponent(btn.dataset.launchApp)}/launch`, { method: "POST" });
+        toast(`${res.launched} açıldı`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  async function loadWolInfo() {
+    try {
+      const res = await api("/api/wol-info");
+      if (res.fast_startup_enabled === true) {
+        $("wol-fast-startup").textContent = "Hızlı Başlatma: Açık (WoL için kapatılması önerilir)";
+      } else if (res.fast_startup_enabled === false) {
+        $("wol-fast-startup").textContent = "Hızlı Başlatma: Kapalı (WoL uyumlu)";
+      } else {
+        $("wol-fast-startup").textContent = "Hazır";
+      }
+
+      const list = $("wol-adapters");
+      list.innerHTML = "";
+      (res.adapters || []).forEach((ad) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const main = document.createElement("div");
+        main.className = "list-item-main";
+        const title = document.createElement("div");
+        title.className = "list-item-title";
+        title.textContent = ad.mac;
+        const sub = document.createElement("div");
+        sub.className = "list-item-sub";
+        sub.textContent = `${ad.interface} • ${ad.ip}`;
+        main.append(title, sub);
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "btn btn-sm";
+        copyBtn.textContent = "Kopyala";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(ad.mac);
+            toast("MAC adresi kopyalandı");
+          } catch (_) {
+            toast(ad.mac);
+          }
+        });
+        row.append(main, copyBtn);
+        list.appendChild(row);
+      });
+      return res;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Power actions
+  document.querySelectorAll("[data-power]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const action = btn.dataset.power;
+      const delay = Number(btn.dataset.delay || 0);
+      const confirmMsg = btn.dataset.confirm;
+      if (confirmMsg) {
+        const ok = await confirmAction("Güç İşlemi", confirmMsg);
+        if (!ok) return;
+      }
+      try {
+        const res = await api("/api/power", {
+          method: "POST",
+          body: JSON.stringify({ action, delay_seconds: delay }),
+        });
+        toast(res.message || "İşlem uygulandı");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  // Clipboard
+  $("clip-pull-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/clipboard");
+      $("clip-text").value = res.text || "";
+      toast("PC panosu alındı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("clip-push-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/clipboard", {
+        method: "POST",
+        body: JSON.stringify({ text: $("clip-text").value }),
+      });
+      toast("PC panosuna kopyalandı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // File Manager
+  async function loadRoots() {
+    const res = await api("/api/files/roots");
+    const sel = $("root-select");
+    sel.innerHTML = "";
+    res.roots.forEach((r) => {
+      const opt = document.createElement("option");
+      opt.value = r.key;
+      opt.textContent = r.label;
+      sel.appendChild(opt);
+    });
+    if (res.roots.some((r) => r.key === "downloads")) sel.value = "downloads";
+    state.currentRoot = sel.value;
+    state.currentPath = "";
+  }
+
+  let cachedFileEntries = [];
+
+  function renderFileEntries(entries) {
+    const q = ($("file-search-input") ? $("file-search-input").value : "").trim().toLowerCase();
+    const filtered = q ? entries.filter((e) => e.name.toLowerCase().includes(q)) : entries;
+    const list = $("file-list");
+    list.innerHTML = "";
+    if (!filtered.length) {
+      list.innerHTML = `<div class="muted" style="padding:12px;">${entries.length ? "Eşleşen dosya yok." : "Klasör boş."}</div>`;
+      return;
+    }
+    filtered.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const icon = entry.is_dir ? "📁" : "📄";
+      const subText = entry.is_dir ? "Klasör" : formatBytes(entry.size);
+      const main = document.createElement("div");
+      main.className = "list-item-main";
+      const title = document.createElement("div");
+      title.className = "list-item-title";
+      title.textContent = `${icon} ${entry.name}`;
+      const sub = document.createElement("div");
+      sub.className = "list-item-sub";
+      sub.textContent = subText;
+      main.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "list-actions";
+
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn btn-sm";
+      openBtn.textContent = entry.is_dir ? "Aç" : "İndir";
+      openBtn.addEventListener("click", async () => {
+        if (entry.is_dir) {
+          state.currentPath = entry.rel_path;
+          if ($("file-search-input")) $("file-search-input").value = "";
+          loadFiles();
+        } else {
+          const token = getSavedToken();
+          const dlRes = await fetch(
+            `/api/files/download?root=${encodeURIComponent(state.currentRoot)}&path=${encodeURIComponent(entry.rel_path)}`,
+            { credentials: "same-origin", headers: token ? { Authorization: `Bearer ${token}` } : {} }
+          );
+          if (!dlRes.ok) {
+            toast("Dosya indirilemedi", true);
+            return;
+          }
+          const blob = await dlRes.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = entry.name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      });
+
+      const pcBtn = document.createElement("button");
+      pcBtn.className = "btn btn-sm btn-icon";
+      pcBtn.title = "PC'de Aç";
+      pcBtn.textContent = "🖥️";
+      pcBtn.addEventListener("click", async () => {
+        try {
+          await api("/api/files/open", {
+            method: "POST",
+            body: JSON.stringify({ root: state.currentRoot, path: entry.rel_path }),
+          });
+          toast(`PC'de açıldı: ${entry.name}`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger btn-sm btn-icon";
+      delBtn.title = "Sil";
+      delBtn.textContent = "🗑️";
+      delBtn.addEventListener("click", async () => {
+        const ok = await confirmAction("Dosyayı Sil", `"${entry.name}" kalıcı olarak silinsin mi?`);
+        if (!ok) return;
+        try {
+          await api("/api/files/delete", {
+            method: "POST",
+            body: JSON.stringify({ root: state.currentRoot, path: entry.rel_path }),
+          });
+          toast(`Silindi: ${entry.name}`);
+          loadFiles();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      actions.append(openBtn, pcBtn, delBtn);
+      row.append(main, actions);
+      list.appendChild(row);
+    });
+  }
+
+  async function loadFiles() {
+    try {
+      const res = await api(
+        `/api/files/list?root=${encodeURIComponent(state.currentRoot)}&path=${encodeURIComponent(state.currentPath)}`
+      );
+      $("path-breadcrumb").textContent = `/${res.current_path}`;
+      cachedFileEntries = res.entries || [];
+      renderFileEntries(cachedFileEntries);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  if ($("file-search-input")) {
+    $("file-search-input").addEventListener("input", () => renderFileEntries(cachedFileEntries));
+  }
+
+  $("root-select").addEventListener("change", (e) => {
+    state.currentRoot = e.target.value;
+    state.currentPath = "";
+    loadFiles();
+  });
+
+  $("file-up-btn").addEventListener("click", () => {
+    if (!state.currentPath) return;
+    const parts = state.currentPath.split("/").filter(Boolean);
+    parts.pop();
+    state.currentPath = parts.join("/");
+    loadFiles();
+  });
+
+  $("file-refresh-btn").addEventListener("click", loadFiles);
+
+  $("file-mkdir-toggle").addEventListener("click", () => {
+    $("mkdir-row").classList.toggle("hidden");
+    if (!$("mkdir-row").classList.contains("hidden")) $("mkdir-input").focus();
+  });
+
+  $("mkdir-create-btn").addEventListener("click", async () => {
+    const name = $("mkdir-input").value.trim();
+    if (!name) return;
+    try {
+      await api("/api/files/mkdir", {
+        method: "POST",
+        body: JSON.stringify({ root: state.currentRoot, path: state.currentPath, name }),
+      });
+      $("mkdir-input").value = "";
+      $("mkdir-row").classList.add("hidden");
+      toast(`Klasör oluşturuldu: ${name}`);
+      loadFiles();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("file-upload-input").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("root", state.currentRoot);
+    fd.append("path", state.currentPath);
+    try {
+      const res = await api("/api/files/upload", { method: "POST", body: fd });
+      toast(`Yüklendi: ${res.filename}`);
+      loadFiles();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  // Open Windows, Apps, URL & Processes
+  async function loadWindows() {
+    try {
+      const res = await api("/api/windows");
+      const list = $("windows-list");
+      list.innerHTML = "";
+      if (!res.windows || !res.windows.length) {
+        list.innerHTML = `<div class="muted" style="padding:10px;">Açık masaüstü penceresi yok.</div>`;
+        return;
+      }
+      res.windows.forEach((w) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const main = document.createElement("div");
+        main.className = "list-item-main";
+        const title = document.createElement("div");
+        title.className = "list-item-title";
+        title.textContent = w.title;
+        const sub = document.createElement("div");
+        sub.className = "list-item-sub";
+        sub.textContent = `PID ${w.pid}${w.minimized ? " • Küçültülmüş" : ""}`;
+        main.append(title, sub);
+
+        const actions = document.createElement("div");
+        actions.className = "list-actions";
+
+        const focusBtn = document.createElement("button");
+        focusBtn.className = "btn btn-sm";
+        focusBtn.textContent = "Öne";
+        focusBtn.addEventListener("click", async () => {
+          await api(`/api/windows/${w.hwnd}/focus`, { method: "POST" }).catch((e) => toast(e.message, true));
+          loadWindows();
+        });
+
+        const minBtn = document.createElement("button");
+        minBtn.className = "btn btn-sm btn-icon";
+        minBtn.textContent = "—";
+        minBtn.title = "Küçült";
+        minBtn.addEventListener("click", async () => {
+          await api(`/api/windows/${w.hwnd}/minimize`, { method: "POST" }).catch((e) => toast(e.message, true));
+          loadWindows();
+        });
+
+        const closeBtn = document.createElement("button");
+        closeBtn.className = "btn btn-danger btn-sm btn-icon";
+        closeBtn.textContent = "✕";
+        closeBtn.title = "Pencereyi Kapat";
+        closeBtn.addEventListener("click", async () => {
+          await api(`/api/windows/${w.hwnd}/close`, { method: "POST" }).catch((e) => toast(e.message, true));
+          setTimeout(loadWindows, 300);
+        });
+
+        actions.append(focusBtn, minBtn, closeBtn);
+        row.append(main, actions);
+        list.appendChild(row);
+      });
+    } catch (_) {}
+  }
+
+  $("win-refresh-btn").addEventListener("click", loadWindows);
+
+  let appEditMode = false;
+
+  async function loadAppsAndShell() {
+    const res = await api("/api/apps");
+    state.allowShell = !!res.allow_shell;
+    const grid = $("apps-grid");
+    grid.innerHTML = "";
+    (res.apps || []).forEach((app) => {
+      const btn = document.createElement("button");
+      btn.className = appEditMode ? "btn btn-danger" : "btn";
+      btn.textContent = appEditMode ? `🗑️ ${app.name}` : `🚀 ${app.name}`;
+      btn.addEventListener("click", async () => {
+        if (appEditMode) {
+          const ok = await confirmAction("Uygulamayı Sil", `"${app.name}" hızlı uygulamalardan kaldırılsın mı?`);
+          if (!ok) return;
+          try {
+            await api(`/api/apps/${encodeURIComponent(app.id)}`, { method: "DELETE" });
+            toast(`${app.name} kaldırıldı`);
+            loadAppsAndShell();
+          } catch (err) {
+            toast(err.message, true);
+          }
+          return;
+        }
+        try {
+          await api(`/api/apps/${encodeURIComponent(app.id)}/launch`, { method: "POST" });
+          toast(`${app.name} başlatıldı`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+      grid.appendChild(btn);
+    });
+
+    if (state.allowShell) {
+      $("shell-badge").textContent = "Aktif";
+      $("shell-controls").classList.remove("hidden");
+      $("shell-disabled-msg").classList.add("hidden");
+    } else {
+      $("shell-badge").textContent = "Kapalı";
+      $("shell-controls").classList.add("hidden");
+      $("shell-disabled-msg").classList.remove("hidden");
+    }
+  }
+
+  $("app-add-toggle").addEventListener("click", () => {
+    $("app-add-form").classList.toggle("hidden");
+  });
+
+  $("app-edit-toggle").addEventListener("click", () => {
+    appEditMode = !appEditMode;
+    $("app-edit-toggle").textContent = appEditMode ? "Bitti" : "Düzenle";
+    loadAppsAndShell();
+  });
+
+  $("new-app-save-btn").addEventListener("click", async () => {
+    const name = $("new-app-name").value.trim();
+    const command = $("new-app-cmd").value.trim();
+    if (!name || !command) return;
+    try {
+      await api("/api/apps", { method: "POST", body: JSON.stringify({ name, command }) });
+      $("new-app-name").value = "";
+      $("new-app-cmd").value = "";
+      $("app-add-form").classList.add("hidden");
+      toast(`${name} eklendi`);
+      loadAppsAndShell();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("url-open-btn").addEventListener("click", async () => {
+    const url = $("url-input").value.trim();
+    if (!url) return;
+    try {
+      await api("/api/open-url", { method: "POST", body: JSON.stringify({ url }) });
+      $("url-input").value = "";
+      toast("Bağlantı PC'de açıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  async function loadProcesses() {
+    const q = $("proc-search").value.trim();
+    try {
+      const res = await api(`/api/processes?q=${encodeURIComponent(q)}&limit=40`);
+      const list = $("proc-list");
+      list.innerHTML = "";
+      res.processes.forEach((p) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const main = document.createElement("div");
+        main.className = "list-item-main";
+        const title = document.createElement("div");
+        title.className = "list-item-title";
+        title.textContent = p.name;
+        const sub = document.createElement("div");
+        sub.className = "list-item-sub";
+        sub.textContent = `PID ${p.pid} • ${p.memory_mb} MB RAM`;
+        main.append(title, sub);
+        row.appendChild(main);
+
+        if (p.protected) {
+          const badge = document.createElement("span");
+          badge.className = "muted";
+          badge.textContent = "Korumalı";
+          row.appendChild(badge);
+        } else {
+          const killBtn = document.createElement("button");
+          killBtn.className = "btn btn-danger btn-sm";
+          killBtn.textContent = "Sonlandır";
+          killBtn.addEventListener("click", async () => {
+            const ok = await confirmAction("İşlemi Sonlandır", `${p.name} (PID ${p.pid}) kapatılsın mı?`);
+            if (!ok) return;
+            try {
+              await api(`/api/processes/${p.pid}/kill`, { method: "POST" });
+              toast(`${p.name} sonlandırıldı`);
+              loadProcesses();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          });
+          row.appendChild(killBtn);
+        }
+        list.appendChild(row);
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("proc-refresh-btn").addEventListener("click", loadProcesses);
+  let procSearchTimer = null;
+  $("proc-search").addEventListener("input", () => {
+    clearTimeout(procSearchTimer);
+    procSearchTimer = setTimeout(loadProcesses, 250);
+  });
+
+  $("shell-run-btn").addEventListener("click", async () => {
+    const command = $("shell-input").value.trim();
+    if (!command) return;
+    try {
+      const res = await api("/api/shell", { method: "POST", body: JSON.stringify({ command }) });
+      const out = $("shell-output");
+      out.textContent = (res.stdout || "") + (res.stderr ? `\n[HATA]\n${res.stderr}` : "") || `(Çıkış kodu: ${res.returncode})`;
+      out.classList.remove("hidden");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  function renderRemoteState(remote) {
+    if (!remote) return;
+    state.remoteState = remote;
+    const badge = $("remote-status-badge");
+    const box = $("remote-url-box");
+    const copyBtn = $("remote-copy-link-btn");
+    const toggleBtn = $("remote-toggle-btn");
+    const note = $("remote-help-note");
+
+    const enabled = !!remote.enabled;
+    toggleBtn.textContent = enabled ? "⏸️ Uzaktan Erişimi Kapat" : "▶️ Uzaktan Erişimi Aç";
+    toggleBtn.classList.toggle("btn-danger", enabled);
+    toggleBtn.classList.toggle("btn-primary", !enabled);
+
+    if (!enabled || remote.status === "disabled") {
+      badge.textContent = "Kapalı";
+      box.textContent = "Uzaktan erişim devre dışı (yalnızca aynı Wi-Fi üzerinden çalışır).";
+      copyBtn.disabled = true;
+    } else if (remote.status === "downloading") {
+      const pct = remote.download_progress != null ? ` (%${remote.download_progress})` : "";
+      badge.textContent = `İndiriliyor${pct}`;
+      box.textContent = `Cloudflare tünel aracı indiriliyor${pct}...`;
+      copyBtn.disabled = true;
+    } else if (remote.status === "verifying") {
+      badge.textContent = "🟡 Doğrulanıyor";
+      box.textContent = "Tünel bağlantısı ve DNS doğrulanıyor (5-15 sn)...";
+      copyBtn.disabled = true;
+    } else if (remote.status === "connected" && remote.public_url) {
+      if (remote.provider === "render_relay") {
+        badge.textContent = "🟢 Aktif (Kalıcı Render)";
+      } else if (remote.provider === "localhost_run") {
+        badge.textContent = "🟢 Aktif (Yedek)";
+      } else {
+        badge.textContent = "🟢 Aktif";
+      }
+      box.textContent = remote.public_url;
+      copyBtn.disabled = false;
+    } else if (remote.status === "error") {
+      badge.textContent = "⚠️ Hata";
+      if (remote.error && (remote.error.includes("429") || remote.error.includes("Tunnelstore"))) {
+        box.textContent = "Cloudflare yoğun — yedek tünele geçiliyor...";
+      } else {
+        box.textContent = remote.error || "Tünel bağlantısı kurulamadı, yeniden deneniyor...";
+      }
+      copyBtn.disabled = true;
+    } else {
+      badge.textContent = "🟡 Bağlanıyor";
+      box.textContent = "Farklı internet bağlantısı hazırlanıyor...";
+      copyBtn.disabled = true;
+    }
+
+    if ($("relay-url-input") && !$("relay-url-input").value && remote.relay_url) {
+      $("relay-url-input").value = remote.relay_url;
+    }
+
+    if (note && (remote.provider === "cloudflare_quick" || remote.provider === "localhost_run" || remote.provider === "render_relay")) {
+      note.textContent =
+        remote.provider === "render_relay"
+          ? "Kalıcı Render sunucusu bağlı! Adres hiç değişmeden 7/24 aynı kalır."
+          : "Telefon mobil veride (4G/5G) veya başka bir Wi-Fi ağındayken de bu adres üzerinden PC'nize bağlanabilirsiniz.";
+    }
+  }
+
+  $("remote-copy-link-btn").addEventListener("click", async () => {
+    const remoteUrl = state.remoteState && state.remoteState.public_url;
+    if (!remoteUrl) {
+      toast("Uzaktan bağlantı adresi henüz hazır değil", true);
+      return;
+    }
+    let token = getSavedToken();
+    if (!token) {
+      try {
+        const res = await api("/api/auth/token");
+        token = res.token;
+        saveToken(token);
+      } catch (err) {
+        toast(err.message, true);
+        return;
+      }
+    }
+    const link = `${remoteUrl}/#pair_token=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      toast("Farklı ağ kalıcı linki kopyalandı");
+    } catch (_) {
+      toast(remoteUrl);
+    }
+  });
+
+  $("remote-restart-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/remote/restart", { method: "POST" });
+      renderRemoteState(res);
+      toast("Uzaktan erişim tüneli yenileniyor");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  if ($("remote-switch-btn")) {
+    $("remote-switch-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/remote/switch", { method: "POST" });
+        renderRemoteState(res);
+        toast("Tünel sağlayıcısı değiştiriliyor...");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  $("remote-toggle-btn").addEventListener("click", async () => {
+    const currentlyEnabled = !!(state.remoteState && state.remoteState.enabled);
+    if (currentlyEnabled) {
+      const ok = await confirmAction(
+        "Uzaktan Erişimi Kapat",
+        "Farklı internetlerden erişim kapatılsın mı? Şu anda tünel üzerinden bağlıysanız bağlantınız kesilir."
+      );
+      if (!ok) return;
+    }
+    try {
+      const res = await api("/api/remote/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled: !currentlyEnabled }),
+      });
+      renderRemoteState(res);
+      toast(res.enabled ? "Uzaktan erişim açıldı" : "Uzaktan erişim kapatıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  if ($("relay-config-toggle")) {
+    $("relay-config-toggle").addEventListener("click", () => {
+      const panel = $("relay-config-panel");
+      if (panel) panel.classList.toggle("hidden");
+    });
+  }
+
+  if ($("relay-save-btn")) {
+    $("relay-save-btn").addEventListener("click", async () => {
+      const relay_url = ($("relay-url-input").value || "").trim();
+      const relay_secret = ($("relay-secret-input").value || "").trim();
+      try {
+        const res = await api("/api/remote/relay-config", {
+          method: "POST",
+          body: JSON.stringify({ relay_url, relay_secret }),
+        });
+        renderRemoteState(res);
+        toast(relay_url ? "Render rölesi kaydedildi, bağlanılıyor..." : "Render rölesi kapatıldı");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  // Voice Control Modal (Web Speech API tr-TR + text fallback)
+  let speechRec = null;
+  let speechListening = false;
+
+  function setVoiceListening(active) {
+    speechListening = active;
+    const micBtn = $("voice-mic-btn");
+    const statusEl = $("voice-status-text");
+    if (micBtn) micBtn.classList.toggle("listening", active);
+    if (statusEl) {
+      statusEl.textContent = active ? "Dinleniyor... Türkçe komutunuzu söyleyin" : "Mikrofona dokunup Türkçe komut söyleyin";
+    }
+  }
+
+  function stopVoiceRecognition() {
+    if (speechRec) {
+      try { speechRec.stop(); } catch (_) {}
+      speechRec = null;
+    }
+    setVoiceListening(false);
+  }
+
+  async function runVoiceCommand(text, confirmed = false) {
+    const cmd = (text || "").trim();
+    if (!cmd) return;
+    const transcriptEl = $("voice-transcript");
+    const resultEl = $("voice-result");
+    if (transcriptEl) {
+      transcriptEl.textContent = cmd;
+      transcriptEl.classList.remove("muted");
+    }
+    try {
+      const res = await api("/api/voice/command", {
+        method: "POST",
+        body: JSON.stringify({ text: cmd, confirmed }),
+      });
+      if (res.requires_confirm) {
+        const ok = await confirmAction("Sesli Komut Onayı", res.confirm_prompt || "Bu işlem uygulansın mı?");
+        if (ok) {
+          await runVoiceCommand(cmd, true);
+        } else if (resultEl) {
+          resultEl.textContent = "İşlem iptal edildi.";
+          resultEl.className = "voice-reply error";
+          resultEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (resultEl) {
+        resultEl.textContent = res.reply || (res.ok ? "Komut uygulandı." : "Komut anlaşılamadı.");
+        resultEl.className = res.ok ? "voice-reply" : "voice-reply error";
+        resultEl.classList.remove("hidden");
+      }
+      if (res.ok) toast(res.reply || "Komut uygulandı");
+    } catch (err) {
+      if (resultEl) {
+        resultEl.textContent = err.message;
+        resultEl.className = "voice-reply error";
+        resultEl.classList.remove("hidden");
+      }
+      toast(err.message, true);
+    }
+  }
+
+  function startVoiceRecognition() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      const msg = location.protocol !== "https:" && location.hostname !== "127.0.0.1" && location.hostname !== "localhost"
+        ? "Tarayıcı mikrofonu için HTTPS (Render/Tünel) gerekir; aşağıdan yazarak veya hazır tuşlarla çalıştırabilirsiniz."
+        : "Bu tarayıcı ses tanımayı desteklemiyor; aşağıdan yazarak çalıştırabilirsiniz.";
+      if ($("voice-status-text")) $("voice-status-text").textContent = msg;
+      toast("Ses tanıma bu bağlantıda desteklenmiyor", true);
+      return;
+    }
+
+    stopVoiceRecognition();
+    const rec = new SpeechRec();
+    rec.lang = "tr-TR";
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    speechRec = rec;
+    setVoiceListening(true);
+
+    let finalText = "";
+    rec.onresult = (ev) => {
+      let interim = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const txt = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) finalText += txt + " ";
+        else interim += txt;
+      }
+      const preview = (finalText + interim).trim();
+      if (preview && $("voice-transcript")) {
+        $("voice-transcript").textContent = preview;
+        $("voice-transcript").classList.remove("muted");
+      }
+    };
+    rec.onerror = (ev) => {
+      setVoiceListening(false);
+      if (ev.error === "not-allowed") {
+        if ($("voice-status-text")) $("voice-status-text").textContent = "Mikrofon izni reddedildi.";
+      } else if (ev.error !== "aborted") {
+        if ($("voice-status-text")) $("voice-status-text").textContent = `Ses hatası (${ev.error}). Tekrar deneyin veya yazın.`;
+      }
+    };
+    rec.onend = () => {
+      const spoken = finalText.trim();
+      setVoiceListening(false);
+      speechRec = null;
+      if (spoken) runVoiceCommand(spoken, false);
+    };
+    try {
+      rec.start();
+    } catch (_) {
+      setVoiceListening(false);
+    }
+  }
+
+  function openVoiceModal() {
+    const modal = $("voice-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+  }
+
+  function closeVoiceModal() {
+    stopVoiceRecognition();
+    const modal = $("voice-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  if ($("voice-open-btn")) $("voice-open-btn").addEventListener("click", openVoiceModal);
+  if ($("live-voice-btn")) $("live-voice-btn").addEventListener("click", openVoiceModal);
+  if ($("voice-close-btn")) $("voice-close-btn").addEventListener("click", closeVoiceModal);
+  if ($("voice-modal")) {
+    $("voice-modal").addEventListener("click", (e) => {
+      if (e.target === $("voice-modal")) closeVoiceModal();
+    });
+  }
+  if ($("voice-mic-btn")) {
+    $("voice-mic-btn").addEventListener("click", () => {
+      if (speechListening) stopVoiceRecognition();
+      else startVoiceRecognition();
+    });
+  }
+  if ($("voice-send-btn")) {
+    $("voice-send-btn").addEventListener("click", () => {
+      const txt = $("voice-text-input").value;
+      $("voice-text-input").value = "";
+      runVoiceCommand(txt, false);
+    });
+  }
+  if ($("voice-text-input")) {
+    $("voice-text-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const txt = $("voice-text-input").value;
+        $("voice-text-input").value = "";
+        runVoiceCommand(txt, false);
+      }
+    });
+  }
+  document.querySelectorAll("[data-voice-sample]").forEach((chip) => {
+    chip.addEventListener("click", () => runVoiceCommand(chip.dataset.voiceSample, false));
+  });
+
+  function renderSavedPcCard(sys, wol) {
+    const hasToken = !!getSavedToken();
+    $("saved-pc-badge").textContent = hasToken ? "✅ Telefona Kayıtlı" : "Oturum Aktif";
+    const firstAdapter = (wol && wol.adapters && wol.adapters[0]) || (sys && sys.addresses && sys.addresses[0]) || {};
+    const host = (sys && sys.hostname) || "Bilgisayar";
+    const mac = firstAdapter.mac || "-";
+    const ip = firstAdapter.ip || location.hostname;
+    $("saved-pc-info").textContent = `${host} • ${location.origin} • MAC: ${mac}`;
+    upsertSavedPcProfile({ hostname: host, mac, ip });
+  }
+
+  $("copy-pair-link-btn").addEventListener("click", async () => {
+    let token = getSavedToken();
+    if (!token) {
+      try {
+        const res = await api("/api/auth/token");
+        token = res.token;
+        saveToken(token);
+      } catch (err) {
+        toast(err.message, true);
+        return;
+      }
+    }
+    const link = `${location.origin}/#pair_token=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      toast("Kalıcı bağlantı kopyalandı");
+    } catch (_) {
+      toast("Bağlantı hazır: adres çubuğundan yer imi ekleyin");
+    }
+  });
+
+  $("forget-pc-btn").addEventListener("click", async () => {
+    const ok = await confirmAction("PC Kaydını Sil", "Bu bilgisayara ait kayıtlı oturum telefondan silinsin mi?");
+    if (!ok) return;
+    removeSavedPcProfile();
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    showAuth();
+    toast("PC kaydı silindi");
+  });
+
+  async function initAppData() {
+    connectControlWs();
+    if ($("tab-screen").classList.contains("active") && !state.userPausedStream) {
+      startScreenStream();
+    }
+    try {
+      const [sys, audio, mons] = await Promise.all([
+        api("/api/system"),
+        api("/api/audio"),
+        api("/api/monitors"),
+      ]);
+      renderTelemetry(sys, audio);
+      const monSel = $("monitor-select");
+      monSel.innerHTML = "";
+      (mons.monitors || []).forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.index;
+        opt.textContent = `${m.label} (${m.width}x${m.height})`;
+        monSel.appendChild(opt);
+      });
+      if (mons.monitors && mons.monitors.length > 1) monSel.value = "1";
+      const [_, __, wol, ___, lockState, _audio, remoteState] = await Promise.all([
+        loadRoots(),
+        loadAppsAndShell(),
+        loadWolInfo(),
+        loadBrightness(),
+        api("/api/control-lock").catch(() => null),
+        loadAudioInputs(),
+        api("/api/remote/status").catch(() => null),
+      ]);
+      if (lockState) applyControlLockState(lockState);
+      if (remoteState) renderRemoteState(remoteState);
+      renderSavedPcCard(sys, wol);
+      await loadFiles();
+      window.dispatchEvent(new CustomEvent("sqnova:init", { detail: { sys, audio } }));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  window.sqnovaPanel = {
+    api,
+    toast,
+    confirmAction,
+    escapeHtml,
+    state,
+    formatBytes,
+    renderTelemetry,
+  };
+
+  // Bootstrap
+  (async () => {
+    if (location.hash && location.hash.includes("pair_token=")) {
+      const params = new URLSearchParams(location.hash.slice(1));
+      const pairedToken = params.get("pair_token");
+      if (pairedToken) {
+        saveToken(pairedToken);
+      }
+      history.replaceState(null, "", "/");
+    }
+    try {
+      const status = await api("/api/auth/status");
+      state.allowShell = !!status.allow_shell;
+      if (status.authenticated) {
+        if (!getSavedToken()) {
+          const tok = await api("/api/auth/token").catch(() => null);
+          if (tok && tok.token) saveToken(tok.token);
+        }
+        showApp();
+      } else {
+        showAuth();
+      }
+    } catch (_) {
+      showAuth();
+    }
+  })();
+})();

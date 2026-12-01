@@ -1,0 +1,107 @@
+"""Authentication, HMAC session tokens, and brute-force rate limiting."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request, WebSocket, status
+
+SESSION_COOKIE_NAME = "pc_panel_session"
+
+
+@dataclass
+class RateLimitState:
+    attempts: int = 0
+    locked_until: float = 0.0
+
+
+class AuthManager:
+    """Handles PIN verification, rate limiting, and signed session tokens."""
+
+    def __init__(self, pin: str, secret_key: str, session_ttl_seconds: int = 31536000) -> None:
+        self._pin = str(pin)
+        self._secret = secret_key.encode("utf-8")
+        self._ttl = session_ttl_seconds
+        self._failures: dict[str, RateLimitState] = defaultdict(RateLimitState)
+        self.max_attempts = 5
+        self.lockout_seconds = 60
+
+    def update_pin(self, new_pin: str) -> None:
+        self._pin = str(new_pin)
+
+    def _sign(self, payload_b64: str) -> str:
+        digest = hmac.new(self._secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+    def create_session_token(self) -> str:
+        payload = {
+            "iat": int(time.time()),
+            "exp": int(time.time()) + self._ttl,
+            "nonce": secrets.token_hex(8),
+        }
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        payload_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        sig = self._sign(payload_b64)
+        return f"{payload_b64}.{sig}"
+
+    def verify_session_token(self, token: str | None) -> bool:
+        if not token or "." not in token:
+            return False
+        try:
+            payload_b64, sig = token.split(".", 1)
+            expected_sig = self._sign(payload_b64)
+            if not hmac.compare_digest(sig, expected_sig):
+                return False
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+            return int(payload.get("exp", 0)) > int(time.time())
+        except Exception:
+            return False
+
+    def verify_pin(self, client_ip: str, candidate_pin: str) -> tuple[bool, int]:
+        """Verify PIN with rate limiting. Returns (ok, retry_after_seconds)."""
+        now = time.time()
+        state = self._failures[client_ip]
+        if state.locked_until > now:
+            return False, int(state.locked_until - now) + 1
+
+        if hmac.compare_digest(candidate_pin.strip(), self._pin):
+            self._failures.pop(client_ip, None)
+            return True, 0
+
+        state.attempts += 1
+        if state.attempts >= self.max_attempts:
+            state.locked_until = now + self.lockout_seconds
+            state.attempts = 0
+            return False, self.lockout_seconds
+        return False, 0
+
+    def is_request_authenticated(self, request: Request) -> bool:
+        cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if self.verify_session_token(cookie):
+            return True
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            return self.verify_session_token(auth_header[7:].strip())
+        return False
+
+    def require_auth(self, request: Request) -> None:
+        if not self.is_request_authenticated(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Oturum doğrulanamadı. Lütfen PIN ile giriş yapın.",
+            )
+
+    def is_websocket_authenticated(self, websocket: WebSocket) -> bool:
+        cookie = websocket.cookies.get(SESSION_COOKIE_NAME)
+        if self.verify_session_token(cookie):
+            return True
+        token = websocket.query_params.get("token")
+        return self.verify_session_token(token)

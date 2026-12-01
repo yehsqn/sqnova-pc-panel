@@ -1,0 +1,1265 @@
+"""Automated tests for the Phone PC Control Panel."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import create_app
+from config import PanelConfig, load_config
+
+
+@pytest.fixture()
+def test_env(tmp_path: Path):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    cfg = PanelConfig(
+        host="127.0.0.1",
+        port=8765,
+        pin="246810",
+        secret_key="test-secret-key-for-unit-tests",
+        upload_dir=str(upload_dir),
+        allow_shell=False,
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    return app, client, cfg
+
+
+def test_health_and_unauthenticated_access(test_env):
+    _, client, _ = test_env
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+
+    res_sys = client.get("/api/system")
+    assert res_sys.status_code == 401
+
+
+def test_login_and_rate_limiting(test_env):
+    _, client, cfg = test_env
+    for _ in range(4):
+        bad = client.post("/api/auth/login", json={"pin": "000000"})
+        assert bad.status_code == 401
+
+    locked = client.post("/api/auth/login", json={"pin": "000000"})
+    assert locked.status_code == 429
+
+    # Valid PIN from another fresh app instance works
+    fresh_client = TestClient(create_app(cfg))
+    ok = fresh_client.post("/api/auth/login", json={"pin": cfg.pin})
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+
+    status_res = fresh_client.get("/api/auth/status")
+    assert status_res.status_code == 200
+    assert status_res.json()["authenticated"] is True
+
+
+def test_qr_pairing_endpoint(test_env):
+    app, client, cfg = test_env
+    bad = client.get("/pair?code=wrong", follow_redirects=False)
+    assert bad.status_code == 302
+    assert "pair=invalid" in bad.headers["location"]
+
+    good = client.get(f"/pair?code={app.state.pairing_code}", follow_redirects=False)
+    assert good.status_code == 302
+    assert good.headers["location"].startswith("/#pair_token=")
+
+    token_from_fragment = good.headers["location"].split("pair_token=", 1)[1]
+    assert len(token_from_fragment) > 10
+
+    # Cookie-based access works
+    sys_res = client.get("/api/system")
+    assert sys_res.status_code == 200
+    assert "cpu" in sys_res.json()
+
+    # Pure Bearer token access works without cookies (e.g. iOS standalone PWA)
+    bare_client = TestClient(app)
+    bearer_res = bare_client.get("/api/system", headers={"Authorization": f"Bearer {token_from_fragment}"})
+    assert bearer_res.status_code == 200
+
+    tok_res = bare_client.get("/api/auth/token", headers={"Authorization": f"Bearer {token_from_fragment}"})
+    assert tok_res.status_code == 200
+    assert tok_res.json()["ttl_seconds"] == cfg.session_ttl_seconds
+
+
+def test_system_processes_and_protection(test_env):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    procs = client.get("/api/processes?limit=10")
+    assert procs.status_code == 200
+    assert len(procs.json()["processes"]) > 0
+
+    # Killing own process must be forbidden
+    self_kill = client.post(f"/api/processes/{os.getpid()}/kill")
+    assert self_kill.status_code == 403
+
+
+def test_screen_audio_and_monitors(test_env):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    mons = client.get("/api/monitors")
+    assert mons.status_code == 200
+    assert len(mons.json()["monitors"]) >= 1
+
+    shot = client.get("/api/screen.jpg?monitor=1&quality=50&width=640")
+    assert shot.status_code in (200, 503)
+    if shot.status_code == 200:
+        assert shot.headers["content-type"] == "image/jpeg"
+        assert shot.content[:2] == b"\xff\xd8"
+
+    audio = client.get("/api/audio")
+    assert audio.status_code == 200
+    assert 0 <= audio.json()["volume"] <= 100
+
+
+def test_screen_jpeg_encoding_with_mock(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import io
+    from PIL import Image
+    import app as app_module
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36), color=(12, 34, 56)).save(buf, format="JPEG")
+    sample_jpeg = buf.getvalue()
+    monkeypatch.setattr(app_module, "capture_screen_jpeg", lambda *args, **kwargs: sample_jpeg)
+
+    shot = client.get("/api/screen.jpg?monitor=1&quality=50&width=640")
+    assert shot.status_code == 200
+    assert shot.headers["content-type"] == "image/jpeg"
+    assert shot.content[:2] == b"\xff\xd8"
+
+
+def test_file_manager_traversal_and_upload(test_env):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    roots = client.get("/api/files/roots")
+    assert roots.status_code == 200
+    root_keys = [r["key"] for r in roots.json()["roots"]]
+    assert len(root_keys) >= 1
+
+    traversal = client.get(f"/api/files/list?root={root_keys[0]}&path=../../Windows")
+    assert traversal.status_code == 403
+
+    # Upload to fallback upload_dir by passing non-existent root key
+    upload = client.post(
+        "/api/files/upload",
+        data={"root": "custom_upload", "path": ""},
+        files={"file": ("merhaba.txt", b"selam pc", "text/plain")},
+    )
+    assert upload.status_code == 200
+    saved = Path(cfg.upload_dir) / upload.json()["filename"]
+    assert saved.exists()
+    assert saved.read_bytes() == b"selam pc"
+
+
+def test_shell_disabled_by_default(test_env):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    res = client.post("/api/shell", json={"command": "echo hi"})
+    assert res.status_code == 403
+
+
+def test_websocket_auth_and_telemetry(test_env):
+    _, client, cfg = test_env
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/control") as ws:
+            ws.receive_text()
+
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    token = login.json()["token"]
+    with client.websocket_connect(f"/ws/control?token={token}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "telemetry"
+        assert "cpu" in msg["system"]
+
+
+def test_load_config_generates_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PANEL_PIN", raising=False)
+    monkeypatch.delenv("PANEL_SECRET", raising=False)
+    monkeypatch.delenv("PANEL_SKIP_SAVE", raising=False)
+    cfg_path = tmp_path / "panel_config.json"
+    cfg = load_config(cfg_path)
+    assert cfg_path.exists()
+    assert len(cfg.pin) == 6
+    assert cfg.allow_shell is False
+    assert cfg.session_ttl_seconds == 365 * 24 * 3600
+
+
+def test_load_config_merges_missing_default_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    monkeypatch.delenv("PANEL_SKIP_SAVE", raising=False)
+    cfg_path = tmp_path / "panel_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "pin": "999888",
+                "secret_key": "keep-this-secret",
+                "quick_apps": [{"id": "notepad", "name": "Not Defteri", "icon": "file-text", "command": "notepad.exe"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_path)
+    ids = {a["id"] for a in cfg.quick_apps}
+    assert {"notepad", "youtube", "spotify", "netflix", "twitch"}.issubset(ids)
+    assert cfg.pin == "999888"
+    assert cfg.secret_key == "keep-this-secret"
+
+
+def test_wol_info_and_youtube_controls(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    wol = client.get("/api/wol-info")
+    assert wol.status_code == 200
+    assert "adapters" in wol.json()
+    assert "fast_startup_enabled" in wol.json()
+
+    apps = client.get("/api/apps")
+    assert apps.status_code == 200
+    app_ids = {a["id"] for a in apps.json()["apps"]}
+    assert {"youtube", "spotify", "netflix", "twitch"}.issubset(app_ids)
+
+    opened_urls: list[str] = []
+    import modules.apps_commands as apps_mod
+
+    monkeypatch.setattr(apps_mod.webbrowser, "open", lambda u: opened_urls.append(u) or True)
+    yt = client.post("/api/youtube/search", json={"query": "lofi hip hop"})
+    assert yt.status_code == 200
+    assert "youtube.com/results?search_query=lofi+hip+hop" in yt.json()["opened"]
+    assert opened_urls == [yt.json()["opened"]]
+
+
+def test_monitor_on_and_off_actions(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import modules.audio_power as ap
+
+    nudges: list[tuple[int, int]] = []
+    monkeypatch.setattr(ap, "move_mouse_relative", lambda dx, dy: nudges.append((dx, dy)))
+    monkeypatch.setattr(ap.ctypes.windll.user32, "PostMessageW", lambda *args: 1)
+
+    res_off = client.post("/api/power", json={"action": "monitor_off"})
+    assert res_off.status_code == 200
+
+    res_on = client.post("/api/power", json={"action": "monitor_on"})
+    assert res_on.status_code == 200
+    assert nudges == [(1, 0), (-1, 0)]
+
+
+def test_local_qr_page_and_cp1254_safe_qr(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    res = client.get("/qr")
+    assert res.status_code == 200
+    assert "data:image/png;base64," in res.text
+    assert cfg.pin in res.text
+
+    import io
+    import start_panel
+
+    buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1254")
+    monkeypatch.setattr(start_panel.sys, "stdout", buf)
+    start_panel._print_qr_safely("http://192.168.1.10:8765/pair?code=test123")
+    buf.flush()
+    buf.seek(0)
+    rendered = buf.read()
+    assert "##" in rendered
+
+
+def test_screen_alert_endpoint(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import modules.alerts as alerts_mod
+
+    called: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(alerts_mod, "_show_popup_async", lambda t, m, l: called.append(("popup", t, m)))
+    monkeypatch.setattr(alerts_mod, "_show_toast_async", lambda t, m, l: called.append(("toast", t, m)))
+    monkeypatch.setattr(alerts_mod, "_speak_async", lambda m: called.append(("speak", "", m)))
+    monkeypatch.setattr(alerts_mod, "_play_beep_async", lambda: called.append(("beep", "", "")))
+
+    res = client.post(
+        "/api/alert",
+        json={
+            "title": "Uyarı",
+            "message": "Yemek hazır!",
+            "mode": "both",
+            "level": "warning",
+            "beep": True,
+            "speak": True,
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["sent"] is True
+    assert ("popup", "Uyarı", "Yemek hazır!") in called
+    assert ("toast", "Uyarı", "Yemek hazır!") in called
+    assert ("speak", "", "Yemek hazır!") in called
+    assert ("beep", "", "") in called
+
+
+def test_windows_brightness_files_and_custom_apps(test_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+    monkeypatch.setenv("PANEL_SKIP_SAVE", "1")
+
+    # Windows list & brightness endpoints respond cleanly
+    win_res = client.get("/api/windows")
+    assert win_res.status_code == 200
+    assert isinstance(win_res.json()["windows"], list)
+
+    br_res = client.get("/api/brightness")
+    assert br_res.status_code == 200
+    assert "supported" in br_res.json()
+
+    # Custom app add + remove
+    add_res = client.post("/api/apps", json={"name": "Deneme Site", "command": "https://example.com"})
+    assert add_res.status_code == 200
+    app_id = add_res.json()["id"]
+
+    del_app = client.delete(f"/api/apps/{app_id}")
+    assert del_app.status_code == 200
+
+    # Safe file mkdir + delete inside a temporary root
+    safe_root = tmp_path / "safe_root"
+    safe_root.mkdir()
+    monkeypatch.setattr(type(cfg), "file_roots", property(lambda self: {"temp": safe_root}))
+
+    mk = client.post("/api/files/mkdir", json={"root": "temp", "path": "", "name": "TestKlasor"})
+    assert mk.status_code == 200
+    assert (safe_root / "TestKlasor").is_dir()
+
+    # Cannot delete root itself
+    del_root = client.post("/api/files/delete", json={"root": "temp", "path": ""})
+    assert del_root.status_code == 403
+
+    del_sub = client.post("/api/files/delete", json={"root": "temp", "path": "TestKlasor"})
+    assert del_sub.status_code == 200
+    assert not (safe_root / "TestKlasor").exists()
+
+
+def test_pick_primary_ip_skips_virtual_adapters_and_audio_fallback(test_env, monkeypatch: pytest.MonkeyPatch):
+    from modules.system_monitor import pick_primary_ip
+
+    adapters = [
+        {"interface": "vEthernet (WSL)", "ip": "172.24.80.1"},
+        {"interface": "VirtualBox Host-Only Network", "ip": "192.168.56.1"},
+        {"interface": "Kablosuz Ağ Bağlantısı", "ip": "192.168.1.55"},
+    ]
+    assert pick_primary_ip(adapters, default_route_ip="192.168.1.55") == "192.168.1.55"
+    assert pick_primary_ip(adapters, default_route_ip=None) == "192.168.1.55"
+
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+    import modules.audio_power as ap
+
+    monkeypatch.setattr(ap, "_get_volume_interface", lambda: (_ for _ in ()).throw(RuntimeError("No speakers")))
+    res = client.get("/api/audio")
+    assert res.status_code == 200
+    assert res.json()["available"] is False
+
+
+def test_control_lock_remote_and_physical_input(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    state_res = client.get("/api/control-lock")
+    assert state_res.status_code == 200
+    assert state_res.json()["remote_locked"] is False
+
+    # Enable watch-only remote lock
+    lock_res = client.post("/api/control-lock", json={"remote_locked": True})
+    assert lock_res.status_code == 200
+    assert lock_res.json()["remote_locked"] is True
+
+    # Control endpoints return 423 while watch-only mode is active
+    blocked_mouse = client.post("/api/input/mouse", json={"action": "click", "button": "left"})
+    assert blocked_mouse.status_code == 423
+    blocked_power = client.post("/api/power", json={"action": "lock"})
+    assert blocked_power.status_code == 423
+
+    # Read-only monitoring still works
+    assert client.get("/api/system").status_code == 200
+
+    # Unlock remote control
+    unlock_res = client.post("/api/control-lock", json={"remote_locked": False})
+    assert unlock_res.json()["remote_locked"] is False
+
+    # Physical PC mouse/keyboard hook lock works without admin
+    ok_lock = client.post("/api/control-lock", json={"pc_input_locked": True})
+    assert ok_lock.status_code == 200
+    assert ok_lock.json()["pc_input_locked"] is True
+
+    ok_unlock = client.post("/api/control-lock", json={"pc_input_locked": False})
+    assert ok_unlock.status_code == 200
+    assert ok_unlock.json()["pc_input_locked"] is False
+
+    # Verify error path when hook creation fails
+    import modules.control_lock as cl_mod
+
+    monkeypatch.setattr(cl_mod.user32, "SetWindowsHookExW", lambda *args: None)
+    denied = client.post("/api/control-lock", json={"pc_input_locked": True})
+    assert denied.status_code == 403
+
+
+def test_microphone_inputs_resample_and_websocket(test_env, monkeypatch: pytest.MonkeyPatch):
+    import numpy as np
+    from modules.mic_stream import resample_to_target_pcm16
+
+    # 0.1s of 44100Hz stereo int16 -> 0.1s of 16000Hz mono int16 (1600 samples = 3200 bytes)
+    stereo = np.full((4410, 2), 1000, dtype=np.int16)
+    pcm = resample_to_target_pcm16(stereo, src_rate=44100, channels=2)
+    assert len(pcm) == 3200
+
+    _, client, cfg = test_env
+    # Unauthenticated WS rejected
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/audio-in") as ws:
+            ws.receive_text()
+
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    token = login.json()["token"]
+
+    inputs_res = client.get("/api/audio/inputs")
+    assert inputs_res.status_code == 200
+    assert "devices" in inputs_res.json()
+
+    import app as app_module
+
+    async def fake_stream(device_idx, queue, stop_event):
+        await queue.put(pcm)
+        stop_event.set()
+
+    monkeypatch.setattr(app_module, "stream_microphone_pcm", fake_stream)
+    with client.websocket_connect(f"/ws/audio-in?token={token}") as ws:
+        fmt = ws.receive_json()
+        assert fmt["type"] == "audio_format"
+        assert fmt["samplerate"] == 16000
+        chunk = ws.receive_bytes()
+        assert chunk == pcm
+
+
+def test_portable_upload_dir_fallback_and_autostart_utf16(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    import install_autostart as ia
+
+    # Simulate panel_config.json copied from another PC with an uncreatable drive/path
+    cfg_path = tmp_path / "panel_config.json"
+    cfg_path.write_text(json.dumps({"upload_dir": "Z:\\NonExistentUser\\Downloads\\PhonePanel"}), encoding="utf-8")
+    monkeypatch.delenv("PANEL_SKIP_SAVE", raising=False)
+    cfg = load_config(cfg_path)
+    assert Path(cfg.upload_dir).exists()
+
+    # Verify autostart VBS writes UTF-16 with PANEL_NO_BROWSER=1
+    fake_startup = tmp_path / "Startup"
+    fake_vbs = fake_startup / "PCKontrolPaneli.vbs"
+    monkeypatch.setattr(ia, "STARTUP_DIR", fake_startup)
+    monkeypatch.setattr(ia, "SHORTCUT_VBS", fake_vbs)
+
+    created = ia.install_autostart()
+    assert created.exists()
+    content = created.read_text(encoding="utf-16")
+    assert 'PANEL_NO_BROWSER' in content
+    assert ia.remove_autostart() is True
+    assert not created.exists()
+
+
+def test_pythonw_null_stdout_stderr_redirects_to_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import start_panel
+
+    monkeypatch.setattr(start_panel, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(start_panel.sys, "stdout", None)
+    monkeypatch.setattr(start_panel.sys, "stderr", None)
+
+    start_panel._ensure_utf8_console()
+    assert start_panel.sys.stdout is not None
+    assert start_panel.sys.stderr is not None
+    print("pythonw background log ok")
+    start_panel.sys.stdout.flush()
+    assert (tmp_path / "panel.log").exists()
+    start_panel.sys.stdout.close()
+
+
+def test_qr_endpoint_blocks_proxied_tunnel_requests(test_env):
+    _, client, _ = test_env
+    # Direct localhost works
+    assert client.get("/qr").status_code == 200
+    assert client.get("/api/local/qr-data").status_code == 200
+
+    # Any Cloudflare / proxy header or external Host header must be blocked (403)
+    for bad_headers in (
+        {"CF-Connecting-IP": "1.2.3.4"},
+        {"CF-Ray": "89abc-IST"},
+        {"X-Forwarded-For": "1.2.3.4"},
+        {"Host": "demo-app.trycloudflare.com"},
+    ):
+        assert client.get("/qr", headers=bad_headers).status_code == 403
+        assert client.get("/api/local/qr-data", headers=bad_headers).status_code == 403
+        assert client.post("/api/local/tunnel/restart", headers=bad_headers).status_code == 403
+
+
+def test_remote_tunnel_manager_parses_url_and_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    from modules import remote_tunnel as rt
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_exe = fake_bin / "cloudflared.exe"
+    fake_exe.write_bytes(b"MZ" + b"\x00" * 1_100_000)
+
+    seen_urls: list[str | None] = []
+
+    class FakeProc:
+        def __init__(self, *args, **kwargs):
+            self._stop_ev = threading.Event()
+            self._lines = [
+                "2026-12-01T15:00:00Z INF +-----------------------------------------+\n",
+                "2026-12-01T15:00:00Z INF |  https://demo-test.trycloudflare.com    |\n",
+                "2026-12-01T15:00:00Z INF +-----------------------------------------+\n",
+                "2026-12-01T15:00:01Z INF Registered tunnel connection connIndex=0\n",
+            ]
+            self.stdout = self._iter_lines()
+
+        def _iter_lines(self):
+            for line in self._lines:
+                yield line
+            self._stop_ev.wait(timeout=10.0)
+
+        def poll(self):
+            return 0 if self._stop_ev.is_set() else None
+
+        def wait(self, timeout=None):
+            self._stop_ev.wait(timeout=timeout)
+            return 0
+
+        def terminate(self):
+            self._stop_ev.set()
+
+        def kill(self):
+            self._stop_ev.set()
+
+    monkeypatch.setattr(rt.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setenv("PANEL_SKIP_SAVE", "1")
+
+    manager = rt.RemoteTunnelManager(
+        port=8765,
+        enabled=True,
+        bin_dir=fake_bin,
+        on_url_change=lambda u: seen_urls.append(u),
+        verify_before_ready=False,
+    )
+    cfg = PanelConfig(
+        host="127.0.0.1",
+        port=8765,
+        pin="246810",
+        secret_key="test-secret-key-for-unit-tests",
+        upload_dir=str(tmp_path),
+        remote_access=True,
+    )
+    app = create_app(cfg, tunnel_manager=manager)
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    try:
+        manager.start()
+        url = manager.wait_for_url(timeout=3.0)
+        assert url == "https://demo-test.trycloudflare.com"
+        assert "https://demo-test.trycloudflare.com" in seen_urls
+
+        st = client.get("/api/remote/status")
+        assert st.status_code == 200
+        assert st.json()["enabled"] is True
+
+        off = client.post("/api/remote/toggle", json={"enabled": False})
+        assert off.status_code == 200
+        assert off.json()["enabled"] is False
+        assert off.json()["status"] == "disabled"
+
+        on = client.post("/api/remote/restart")
+        assert on.status_code == 200
+        assert on.json()["enabled"] is True
+        url2 = manager.wait_for_url(timeout=3.0)
+        assert url2 == "https://demo-test.trycloudflare.com"
+    finally:
+        manager.stop()
+
+
+def test_client_ip_uses_forwarded_header_only_from_loopback(test_env):
+    _, client, _ = test_env
+    # 5 failed attempts from forwarded IP A should lock out only IP A, not IP B
+    for _ in range(5):
+        client.post("/api/auth/login", json={"pin": "000000"}, headers={"CF-Connecting-IP": "198.51.100.10"})
+
+    locked = client.post("/api/auth/login", json={"pin": "000000"}, headers={"CF-Connecting-IP": "198.51.100.10"})
+    assert locked.status_code == 429
+
+    other_ip = client.post("/api/auth/login", json={"pin": "000000"}, headers={"CF-Connecting-IP": "198.51.100.20"})
+    assert other_ip.status_code == 401
+
+
+def test_ws_control_mouse_move_and_scroll_direct(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    import app as app_module
+
+    moves: list[tuple[int, int]] = []
+    scrolls: list[int] = []
+    clicks: list[tuple[str, bool]] = []
+    monkeypatch.setattr(app_module, "move_mouse_relative", lambda dx, dy: moves.append((dx, dy)))
+    monkeypatch.setattr(app_module, "scroll_mouse", lambda delta: scrolls.append(delta))
+    monkeypatch.setattr(app_module, "click_mouse", lambda btn, dbl: clicks.append((btn, dbl)))
+
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    token = login.json()["token"]
+    with client.websocket_connect(f"/ws/control?token={token}") as ws:
+        ws.send_json({"type": "mouse_move", "dx": 14, "dy": -9})
+        ws.send_json({"type": "mouse_scroll", "delta": 120})
+        ws.send_json({"type": "mouse_click", "button": "left", "double": False})
+        # Receive initial telemetry so the server processes the preceding frames
+        msg = ws.receive_json()
+        assert msg["type"] == "telemetry"
+
+    assert moves == [(14, -9)]
+    assert scrolls == [120]
+    assert clicks == [("left", False)]
+
+
+def test_remote_tunnel_falls_back_to_localhost_run_on_429(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    from modules import remote_tunnel as rt
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_exe = fake_bin / "cloudflared.exe"
+    fake_exe.write_bytes(b"MZ" + b"\x00" * 1_100_000)
+
+    fake_ssh = tmp_path / "ssh.exe"
+    fake_ssh.write_bytes(b"MZ")
+
+    calls: list[list[str]] = []
+
+    class FakeCf429Proc:
+        def __init__(self):
+            self.stdout = iter([
+                "2026-12-01T16:00:00Z ERR quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed\n"
+            ])
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    class FakeSshProc:
+        def __init__(self):
+            self._stop_ev = threading.Event()
+            self.stdout = self._iter_lines()
+
+        def _iter_lines(self):
+            yield "abcd1234.app.lhr.life tunneled with tls termination, https://abcd1234.app.lhr.life\n"
+            self._stop_ev.wait(timeout=10.0)
+
+        def poll(self):
+            return 0 if self._stop_ev.is_set() else None
+
+        def wait(self, timeout=None):
+            self._stop_ev.wait(timeout=timeout)
+            return 0
+
+        def terminate(self):
+            self._stop_ev.set()
+
+        def kill(self):
+            self._stop_ev.set()
+
+    def fake_popen(cmd, *args, **kwargs):
+        calls.append(cmd)
+        if "cloudflared" in str(cmd[0]).lower():
+            return FakeCf429Proc()
+        return FakeSshProc()
+
+    monkeypatch.setattr(rt.subprocess, "Popen", fake_popen)
+
+    manager = rt.RemoteTunnelManager(port=8765, enabled=True, bin_dir=fake_bin, verify_before_ready=False)
+    monkeypatch.setattr(manager, "find_ssh", lambda: fake_ssh)
+
+    try:
+        manager.start()
+        url = manager.wait_for_url(timeout=4.0)
+        assert url == "https://abcd1234.app.lhr.life"
+        st = manager.get_state()
+        assert st["provider"] == "localhost_run"
+        assert st["status"] == "connected"
+        assert st["error"] is None
+        assert len(calls) >= 2
+    finally:
+        manager.stop()
+
+
+def test_ws_screen_streams_jpeg_with_ack_flow_control(test_env, monkeypatch: pytest.MonkeyPatch):
+    import io
+    from PIL import Image
+    import app as app_module
+
+    _, client, cfg = test_env
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36), color=(20, 80, 140)).save(buf, format="JPEG")
+    sample_jpeg = buf.getvalue()
+    monkeypatch.setattr(app_module, "capture_screen_jpeg", lambda *args, **kwargs: sample_jpeg)
+
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    token = login.json()["token"]
+
+    with client.websocket_connect(f"/ws/screen?token={token}") as ws:
+        ws.send_json({"active": True, "monitor": 1, "fps": 10, "quality": 42, "width": 854, "use_ack": True})
+        frame1 = ws.receive_bytes()
+        assert frame1[:2] == b"\xff\xd8"
+        ws.send_json({"type": "ack"})
+        frame2 = ws.receive_bytes()
+        assert frame2[:2] == b"\xff\xd8"
+
+
+def test_remote_tunnel_verifies_before_ready_and_switches_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import time
+    from modules import remote_tunnel as rt
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_exe = fake_bin / "cloudflared.exe"
+    fake_exe.write_bytes(b"MZ" + b"\x00" * 1_100_000)
+
+    fake_ssh = tmp_path / "ssh.exe"
+    fake_ssh.write_bytes(b"MZ")
+
+    class FakeCfProc:
+        def __init__(self):
+            self._stop_ev = threading.Event()
+            self.stdout = self._iter_lines()
+
+        def _iter_lines(self):
+            yield "2026-12-01T15:00:00Z INF https://verify-me.trycloudflare.com\n"
+            yield "2026-12-01T15:00:00Z INF Registered tunnel connection connIndex=0\n"
+            self._stop_ev.wait(timeout=10.0)
+
+        def poll(self):
+            return 0 if self._stop_ev.is_set() else None
+
+        def wait(self, timeout=None):
+            self._stop_ev.wait(timeout=timeout)
+            return 0
+
+        def terminate(self):
+            self._stop_ev.set()
+
+        def kill(self):
+            self._stop_ev.set()
+
+    class FakeSshProc:
+        def __init__(self):
+            self._stop_ev = threading.Event()
+            self.stdout = self._iter_lines()
+
+        def _iter_lines(self):
+            yield "switch999.app.lhr.life tunneled with tls termination, https://switch999.app.lhr.life\n"
+            self._stop_ev.wait(timeout=10.0)
+
+        def poll(self):
+            return 0 if self._stop_ev.is_set() else None
+
+        def wait(self, timeout=None):
+            self._stop_ev.wait(timeout=timeout)
+            return 0
+
+        def terminate(self):
+            self._stop_ev.set()
+
+        def kill(self):
+            self._stop_ev.set()
+
+    def fake_popen(cmd, *args, **kwargs):
+        if "cloudflared" in str(cmd[0]).lower():
+            return FakeCfProc()
+        return FakeSshProc()
+
+    monkeypatch.setattr(rt.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("PANEL_SKIP_SAVE", "1")
+
+    manager = rt.RemoteTunnelManager(port=8765, enabled=True, bin_dir=fake_bin, verify_before_ready=True)
+    monkeypatch.setattr(manager, "find_ssh", lambda: fake_ssh)
+
+    probe_ready = threading.Event()
+
+    def fake_wait_and_verify(url, provider, proc, run_stop):
+        with manager._lock:
+            manager._status = "verifying"
+        if provider == "cloudflare_quick":
+            probe_ready.wait(timeout=3.0)
+        return not run_stop.is_set()
+
+    monkeypatch.setattr(manager, "_wait_and_verify", fake_wait_and_verify)
+
+    cfg = PanelConfig(
+        host="127.0.0.1",
+        port=8765,
+        pin="246810",
+        secret_key="test-secret-key-for-unit-tests",
+        upload_dir=str(tmp_path),
+        remote_access=True,
+    )
+    app = create_app(cfg, tunnel_manager=manager)
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    try:
+        manager.start()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and manager.get_state()["status"] != "verifying":
+            time.sleep(0.02)
+        assert manager.get_state()["status"] == "verifying"
+        assert manager.get_state()["public_url"] is None
+
+        probe_ready.set()
+        url = manager.wait_for_url(timeout=3.0)
+        assert url == "https://verify-me.trycloudflare.com"
+        assert manager.get_state()["provider"] == "cloudflare_quick"
+
+        # Local tunnel switch blocked over proxied request
+        assert client.post("/api/local/tunnel/switch", headers={"CF-Connecting-IP": "1.2.3.4"}).status_code == 403
+
+        # Switch provider via authenticated API to localhost_run
+        sw = client.post("/api/remote/switch")
+        assert sw.status_code == 200
+        url2 = manager.wait_for_url(timeout=3.0)
+        assert url2 == "https://switch999.app.lhr.life"
+        assert manager.get_state()["provider"] == "localhost_run"
+
+        # Switch back via local endpoint
+        sw2 = client.post("/api/local/tunnel/switch")
+        assert sw2.status_code == 200
+        url3 = manager.wait_for_url(timeout=3.0)
+        assert url3 == "https://verify-me.trycloudflare.com"
+        assert manager.get_state()["provider"] == "cloudflare_quick"
+    finally:
+        probe_ready.set()
+        manager.stop()
+
+
+def test_voice_command_parser_and_endpoint(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    from modules import apps_commands, audio_power, screen_input
+
+    vol_calls: list[int] = []
+    yt_calls: list[str] = []
+    typed_calls: list[str] = []
+    power_calls: list[tuple[str, int]] = []
+
+    monkeypatch.setattr(audio_power, "set_audio_volume", lambda lvl: vol_calls.append(lvl) or {"volume": lvl, "muted": False})
+    monkeypatch.setattr(apps_commands, "search_youtube_on_pc", lambda q: yt_calls.append(q) or {"opened": q})
+    monkeypatch.setattr(screen_input, "type_unicode_text", lambda t: typed_calls.append(t))
+    monkeypatch.setattr(audio_power, "run_power_action", lambda a, d=0: power_calls.append((a, d)) or {"action": a})
+
+    r1 = client.post("/api/voice/command", json={"text": "sesi %40 yap"})
+    assert r1.status_code == 200
+    assert r1.json()["ok"] is True
+    assert vol_calls == [40]
+
+    r2 = client.post("/api/voice/command", json={"text": "YouTube'da lofi hip hop aç"})
+    assert r2.status_code == 200
+    assert r2.json()["ok"] is True
+    assert yt_calls == ["lofi hip hop"]
+
+    r3 = client.post("/api/voice/command", json={"text": "yaz merhaba dünya"})
+    assert r3.status_code == 200
+    assert r3.json()["ok"] is True
+    assert typed_calls == ["merhaba dünya"]
+
+    r4 = client.post("/api/voice/command", json={"text": "bilgisayarı kapat"})
+    assert r4.status_code == 200
+    assert r4.json()["requires_confirm"] is True
+    assert power_calls == []
+
+    r5 = client.post("/api/voice/command", json={"text": "bilgisayarı kapat", "confirmed": True})
+    assert r5.status_code == 200
+    assert r5.json()["ok"] is True
+    assert power_calls == [("shutdown", 0)]
+
+
+def test_relay_server_http_ws_and_blocks_qr():
+    import asyncio
+    import base64
+    import json
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+    import websockets
+
+    from relay.server import create_relay_app
+
+    relay_app = create_relay_app("secret123")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(uvicorn.Config(relay_app, host="127.0.0.1", port=port, log_level="warning"))
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    try:
+        deadline = time.time() + 5.0
+        while not server.started and time.time() < deadline:
+            time.sleep(0.05)
+        assert server.started
+
+        async def _exercise():
+            base = f"http://127.0.0.1:{port}"
+            ws_base = f"ws://127.0.0.1:{port}"
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                ping_off = await client.get(f"{base}/relay/ping")
+                assert ping_off.status_code == 200
+                assert ping_off.json() == {"ok": True, "pc_online": False}
+
+                assert (await client.get(f"{base}/api/system")).status_code == 503
+                assert (await client.get(f"{base}/qr")).status_code == 403
+                assert (await client.get(f"{base}/api/local/qr-data")).status_code == 403
+
+                # Wrong secret rejected
+                with pytest.raises(Exception):
+                    async with websockets.connect(f"{ws_base}/relay/agent?secret=wrong") as ws:
+                        await ws.recv()
+
+                async with websockets.connect(f"{ws_base}/relay/agent?secret=secret123") as agent_ws:
+                    ping_on = await client.get(f"{base}/relay/ping")
+                    assert ping_on.json() == {"ok": True, "pc_online": True}
+
+                    req_task = asyncio.create_task(client.get(f"{base}/api/health"))
+                    req_msg = json.loads(await asyncio.wait_for(agent_ws.recv(), timeout=5.0))
+                    assert req_msg["t"] == "http_req"
+                    assert req_msg["path"] == "/api/health"
+                    await agent_ws.send(
+                        json.dumps(
+                            {
+                                "t": "http_res",
+                                "id": req_msg["id"],
+                                "status": 200,
+                                "headers": [
+                                    ["content-type", "application/json"],
+                                    ["set-cookie", "pc_panel_session=tok123; Path=/; HttpOnly"],
+                                ],
+                                "body_b64": base64.b64encode(b'{"status":"ok"}').decode("ascii"),
+                            }
+                        )
+                    )
+                    proxied = await asyncio.wait_for(req_task, timeout=5.0)
+                    assert proxied.status_code == 200
+                    assert proxied.json() == {"status": "ok"}
+                    assert "pc_panel_session=tok123" in proxied.headers.get("set-cookie", "")
+
+        asyncio.run(_exercise())
+    finally:
+        server.should_exit = True
+        srv_thread.join(timeout=3.0)
+
+
+def test_remote_relay_config_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PANEL_SKIP_SAVE", "1")
+    cfg = PanelConfig(
+        host="127.0.0.1",
+        port=8765,
+        pin="246810",
+        secret_key="test-secret-key-for-unit-tests",
+        upload_dir=str(tmp_path),
+        remote_access=True,
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    bad = client.post("/api/remote/relay-config", json={"relay_url": "ftp://invalid", "relay_secret": "abc"})
+    assert bad.status_code == 400
+
+    missing_sec = client.post("/api/remote/relay-config", json={"relay_url": "https://demo.onrender.com", "relay_secret": ""})
+    assert missing_sec.status_code == 400
+
+    # Prevent real outbound WS connection in unit test
+    monkeypatch.setattr(app.state.tunnel, "configure_relay", lambda u, s: {"enabled": True, "provider": "render_relay", "relay_configured": True, "relay_url": u})
+    ok = client.post("/api/remote/relay-config", json={"relay_url": "https://demo.onrender.com/", "relay_secret": "mysec"})
+    assert ok.status_code == 200
+    assert ok.json()["provider"] == "render_relay"
+    assert cfg.relay_url == "https://demo.onrender.com"
+    assert cfg.relay_secret == "mysec"
+
+
+def test_audio_sessions_mic_panic_mute_and_power_plans(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import modules.audio_power as ap
+
+    fake_state = {"vol": 0.65, "muted": 0, "mic_muted": 0, "master_muted": 0}
+
+    class FakeSimpleVol:
+        def GetMasterVolume(self):
+            return fake_state["vol"]
+
+        def SetMasterVolume(self, val, _ctx):
+            fake_state["vol"] = val
+
+        def GetMute(self):
+            return fake_state["muted"]
+
+        def SetMute(self, val, _ctx):
+            fake_state["muted"] = int(val)
+
+    class FakeProc:
+        def __init__(self, name, pid):
+            self._name = name
+            self.pid = pid
+
+        def name(self):
+            return self._name
+
+    class FakeSession:
+        def __init__(self, name, pid, state=1):
+            self.Process = FakeProc(name, pid) if name else None
+            self.SimpleAudioVolume = FakeSimpleVol()
+            self.State = state
+
+    class FakeEndpoint:
+        def __init__(self, key):
+            self._key = key
+
+        def GetMasterVolumeLevelScalar(self):
+            return 0.8
+
+        def SetMasterVolumeLevelScalar(self, val, _ctx):
+            pass
+
+        def GetMute(self):
+            return fake_state[self._key]
+
+        def SetMute(self, val, _ctx):
+            fake_state[self._key] = int(val)
+
+    monkeypatch.setattr(ap.AudioUtilities, "GetAllSessions", staticmethod(lambda: [FakeSession("brave.exe", 1234, 1)]))
+    monkeypatch.setattr(ap, "_get_volume_interface", lambda: FakeEndpoint("master_muted"))
+    monkeypatch.setattr(ap, "_get_mic_volume_interface", lambda: FakeEndpoint("mic_muted"))
+
+    sess = client.get("/api/audio/sessions")
+    assert sess.status_code == 200
+    assert sess.json()["sessions"][0]["id"] == "brave.exe"
+    assert sess.json()["mic"]["available"] is True
+
+    set_res = client.post("/api/audio/sessions/set", json={"app_id": "brave.exe", "volume": 40, "muted": True})
+    assert set_res.status_code == 200
+    assert set_res.json()["volume"] == 40
+    assert set_res.json()["muted"] is True
+
+    mic_res = client.post("/api/audio/mic", json={"muted": True})
+    assert mic_res.status_code == 200
+    assert mic_res.json()["muted"] is True
+
+    panic_res = client.post("/api/audio/panic-mute", json={"muted": True})
+    assert panic_res.status_code == 200
+    assert panic_res.json()["muted"] is True
+    assert fake_state["master_muted"] == 1
+    assert fake_state["mic_muted"] == 1
+
+    # Mock powercfg /list & /setactive
+    sample_out = (
+        "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Dengeli) *\n"
+        "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Yüksek performans)\n"
+    )
+    active_guid = {"val": "381b4222-f694-41f0-9685-ff5bb260df2e"}
+
+    class FakeProcOut:
+        def __init__(self, stdout="", rc=0):
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = rc
+
+    def fake_run(cmd, **_kw):
+        if cmd[:2] == ["powercfg", "/list"]:
+            lines = [
+                f"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Dengeli){' *' if active_guid['val'] == '381b4222-f694-41f0-9685-ff5bb260df2e' else ''}",
+                f"Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Yüksek performans){' *' if active_guid['val'] == '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' else ''}",
+            ]
+            return FakeProcOut("\n".join(lines))
+        if cmd[:2] == ["powercfg", "/setactive"]:
+            active_guid["val"] = cmd[2]
+            return FakeProcOut("")
+        return FakeProcOut("")
+
+    monkeypatch.setattr(ap.subprocess, "run", fake_run)
+    plans = client.get("/api/system/power-plans")
+    assert plans.status_code == 200
+    assert len(plans.json()["plans"]) == 2
+
+    bad_plan = client.post("/api/system/power-plans", json={"guid": "not-a-valid-guid-string-at-all-123"})
+    assert bad_plan.status_code == 400
+
+    sw = client.post("/api/system/power-plans", json={"guid": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"})
+    assert sw.status_code == 200
+    assert active_guid["val"] == "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+
+
+def test_macros_crud_and_execution(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import modules.screen_input as si
+
+    sent_combos: list[str] = []
+    sent_texts: list[str] = []
+    monkeypatch.setattr(si, "press_key_combo", lambda c: sent_combos.append(c))
+    monkeypatch.setattr(si, "type_unicode_text", lambda t: sent_texts.append(t))
+
+    lst = client.get("/api/macros")
+    assert lst.status_code == 200
+    assert any(m["id"] == "snip" for m in lst.json()["macros"])
+
+    created = client.post(
+        "/api/macros",
+        json={"name": "E-posta İmza", "icon": "✉️", "color": "#22c55e", "kind": "snippet", "value": "saygılar@sqnova.com"},
+    )
+    assert created.status_code == 200
+    mid = created.json()["macro"]["id"]
+
+    run_res = client.post(f"/api/macros/{mid}/run")
+    assert run_res.status_code == 200
+    assert sent_texts == ["saygılar@sqnova.com"]
+
+    run_builtin = client.post("/api/macros/snap_left/run")
+    assert run_builtin.status_code == 200
+    assert sent_combos == ["win+left"]
+
+    deleted = client.delete(f"/api/macros/{mid}")
+    assert deleted.status_code == 200
+    assert all(m["id"] != mid for m in deleted.json()["macros"])
+
+
+def test_deck_layout_templates_notes_todos(test_env):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    deck_res = client.get("/api/deck")
+    assert deck_res.status_code == 200
+    data = deck_res.json()
+    assert len(data["catalog"]) >= 18
+    assert len(data["deck"]["pages"]) == 3
+
+    updated = client.put(
+        "/api/deck",
+        json={
+            "active_page": "custom1",
+            "pages": [{"id": "custom1", "name": "Özel", "widgets": [{"id": "w1", "type": "clock", "colSpan": 2}]}],
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["deck"]["pages"][0]["widgets"][0]["colSpan"] == 2
+
+    tpl = client.post("/api/deck/template", json={"template_id": "audio_studio"})
+    assert tpl.status_code == 200
+    assert tpl.json()["deck"]["pages"][0]["id"] == "audio-main"
+
+    notes = client.put("/api/desk/notes", json={"notes": "Canlı yayın kontrol listesi"})
+    assert notes.status_code == 200
+    assert notes.json()["notes"] == "Canlı yayın kontrol listesi"
+
+    todos = client.put("/api/desk/todos", json={"todos": [{"id": "t1", "text": "Mikrofonu test et", "done": True}]})
+    assert todos.status_code == 200
+    assert todos.json()["todos"][0]["done"] is True
+
+
+def test_webhooks_incoming_secret_and_integrations_config_masking(test_env):
+    _, client, cfg = test_env
+    secret = cfg.integrations["webhook_secret"]
+
+    # Unauthenticated and missing secret -> 401
+    unauth = client.post("/api/webhooks/incoming", json={"title": "CI", "message": "Test"})
+    assert unauth.status_code == 401
+
+    # Valid secret -> 200 even without login session
+    accepted = client.post(
+        "/api/webhooks/incoming",
+        headers={"X-Webhook-Secret": secret},
+        json={"title": "Deploy", "message": "Render sunucu hazır", "level": "success", "source": "github", "value": "v2.0"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["event"]["title"] == "Deploy"
+
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+    listed = client.get("/api/webhooks")
+    assert listed.status_code == 200
+    assert listed.json()["events"][0]["value"] == "v2.0"
+
+    saved_cfg = client.put(
+        "/api/integrations/config",
+        json={
+            "weather_city": "Ankara",
+            "ping_host": "8.8.8.8",
+            "obs": {"enabled": True, "host": "127.0.0.1", "port": 4455, "password": "obs-secret-password"},
+            "home_assistant": {"enabled": True, "url": "http://ha.local:8123", "token": "ha-secret-token", "entities": ["light.desk"]},
+        },
+    )
+    assert saved_cfg.status_code == 200
+    body = saved_cfg.json()
+    assert body["obs"]["has_password"] is True
+    assert "password" not in body["obs"]
+    assert body["home_assistant"]["has_token"] is True
+    assert "token" not in body["home_assistant"]
+
+    # Omitting password/token on subsequent PUT preserves existing secrets
+    saved_cfg2 = client.put("/api/integrations/config", json={"weather_city": "İzmir", "obs": {"enabled": True, "password": ""}})
+    assert saved_cfg2.status_code == 200
+    assert cfg.integrations["obs"]["password"] == "obs-secret-password"
+
+
+def test_voice_commands_phonebox_extensions(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    import modules.audio_power as ap
+
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(ap, "panic_mute", lambda m: calls.append(("panic", m)) or {"muted": m})
+    monkeypatch.setattr(ap, "set_mic_audio_state", lambda volume=None, muted=None: calls.append(("mic", muted)) or {"available": True, "muted": bool(muted)})
+    monkeypatch.setattr(ap, "list_power_plans", lambda: [{"guid": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "name": "Yüksek performans", "active": False}])
+    monkeypatch.setattr(ap, "set_power_plan", lambda g: calls.append(("plan", g)) or {"active_guid": g})
+
+    r1 = client.post("/api/voice/command", json={"text": "Acil sessiz"})
+    assert r1.status_code == 200 and r1.json()["action"] == "panic_mute"
+
+    r2 = client.post("/api/voice/command", json={"text": "Mikrofonu kapat"})
+    assert r2.status_code == 200 and r2.json()["action"] == "mic_mute"
+
+    r3 = client.post("/api/voice/command", json={"text": "Yüksek performans moduna geç"})
+    assert r3.status_code == 200 and r3.json()["action"] == "power_plan"
+
+    assert ("panic", True) in calls
+    assert ("mic", True) in calls
+    assert ("plan", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") in calls
+

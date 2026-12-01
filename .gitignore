@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+panel_config.json
+qr_kod.png
+baglanti_bilgisi.txt
+panel.log
+bin/
