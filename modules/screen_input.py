@@ -11,7 +11,7 @@ from typing import Any
 
 import mss
 from mss.exception import ScreenShotError
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageGrab
 
 _THREAD_LOCAL = threading.local()
 
@@ -246,6 +246,31 @@ def compute_zoom_roi(
     return left, top, right, bottom, roi
 
 
+def _draw_cursor_on_image(img: Image.Image, mon: dict[str, Any], left: int, top: int, crop_w: int, crop_h: int) -> None:
+    """Overlay a crisp visible Windows cursor arrow mapped cleanly into the cropped image."""
+    pt = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return
+    rel_x = pt.x - mon["left"] - left
+    rel_y = pt.y - mon["top"] - top
+    if rel_x < -4 or rel_y < -4 or rel_x > crop_w + 4 or rel_y > crop_h + 4:
+        return
+    sx = int(round(rel_x * img.width / max(1, crop_w)))
+    sy = int(round(rel_y * img.height / max(1, crop_h)))
+    scale = max(1.0, img.width / 720.0)
+    poly = [
+        (sx, sy),
+        (sx, sy + int(17 * scale)),
+        (sx + int(4.5 * scale), sy + int(13 * scale)),
+        (sx + int(8.5 * scale), sy + int(20 * scale)),
+        (sx + int(11 * scale), sy + int(18.5 * scale)),
+        (sx + int(7 * scale), sy + int(11.5 * scale)),
+        (sx + int(12.5 * scale), sy + int(11.5 * scale)),
+    ]
+    draw = ImageDraw.Draw(img)
+    draw.polygon(poly, fill=(255, 255, 255), outline=(15, 23, 42))
+
+
 def capture_screen_frame(
     monitor_index: int = 1,
     quality: int = 60,
@@ -254,8 +279,9 @@ def capture_screen_frame(
     cx: float = 0.5,
     cy: float = 0.5,
     follow_cursor: bool = False,
+    draw_cursor: bool = True,
 ) -> tuple[bytes, dict[str, float]]:
-    """Capture monitor, apply native HD ROI crop if zoomed, resize, and encode compact JPEG."""
+    """Capture monitor, apply native HD ROI crop if zoomed, resize, overlay cursor, and encode JPEG."""
     img: Image.Image | None = None
     sct = _get_mss()
     idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
@@ -284,12 +310,17 @@ def capture_screen_frame(
         cx, cy = get_cursor_normalized(idx)
 
     left, top, right, bottom, roi = compute_zoom_roi(img.width, img.height, zoom=zoom, cx=cx, cy=cy)
+    crop_w = max(1, right - left)
+    crop_h = max(1, bottom - top)
     if roi["zoom"] > 1.02:
         img = img.crop((left, top, right, bottom))
 
     if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
         img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
+
+    if draw_cursor:
+        _draw_cursor_on_image(img, mon, left, top, crop_w, crop_h)
 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling="4:2:0")

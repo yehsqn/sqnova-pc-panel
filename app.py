@@ -37,6 +37,7 @@ from modules.alerts import send_screen_alert
 from modules.apps_commands import (
     add_quick_app,
     launch_quick_app,
+    open_or_focus_app,
     open_url_on_pc,
     remove_quick_app,
     run_shell_command,
@@ -64,6 +65,8 @@ from modules.deck_store import DECK_TEMPLATES, WIDGET_CATALOG, apply_deck_templa
 from modules.integrations import (
     WebhookStore,
     control_docker_container,
+    get_hacker_news,
+    get_markets_crypto,
     get_weather,
     ha_get_states,
     ha_toggle_entity,
@@ -97,8 +100,16 @@ from modules.screen_input import (
     scroll_mouse,
     type_unicode_text,
 )
-from modules.system_monitor import get_system_snapshot, get_wol_info, list_processes, terminate_process
-from modules.windows_mgr import control_window, list_open_windows
+from modules.system_monitor import (
+    get_system_snapshot,
+    get_wol_info,
+    list_grouped_processes,
+    list_local_ai_sessions,
+    list_processes,
+    terminate_process,
+    terminate_process_group,
+)
+from modules.windows_mgr import click_dialog_action, control_window, list_open_windows
 
 STATIC_DIR = BASE_DIR / "static"
 
@@ -275,6 +286,15 @@ class WebhookIncomingRequest(BaseModel):
 
 class HaToggleRequest(BaseModel):
     entity_id: str = Field(..., min_length=3, max_length=100)
+
+
+class ProcessGroupKillRequest(BaseModel):
+    pids: list[int] = Field(..., min_length=1, max_length=40)
+
+
+class AiActionRequest(BaseModel):
+    intent: str = "allow"
+    app: str = ""
 
 
 _PROXY_HEADER_NAMES = (
@@ -692,6 +712,15 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     async def api_processes(q: str = "", limit: int = 50) -> dict[str, Any]:
         procs = await asyncio.to_thread(list_processes, q, limit)
         return {"processes": procs}
+
+    @app.get("/api/processes/grouped", dependencies=[Depends(require_user)])
+    async def api_processes_grouped(limit: int = 12) -> dict[str, Any]:
+        groups = await asyncio.to_thread(list_grouped_processes, limit)
+        return {"groups": groups}
+
+    @app.post("/api/processes/group-kill", dependencies=[Depends(require_control_unlocked)])
+    async def api_processes_group_kill(payload: ProcessGroupKillRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(terminate_process_group, payload.pids)
 
     @app.post("/api/processes/{pid}/kill", dependencies=[Depends(require_control_unlocked)])
     async def api_kill_process(pid: int) -> dict[str, Any]:
@@ -1176,6 +1205,32 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         target_city = (city or config.weather_city or "Istanbul").strip()
         return await get_weather(target_city)
 
+    @app.get("/api/desk/ai-sessions", dependencies=[Depends(require_user)])
+    async def api_desk_ai_sessions() -> dict[str, Any]:
+        return {"sessions": await asyncio.to_thread(list_local_ai_sessions)}
+
+    @app.post("/api/desk/ai-action", dependencies=[Depends(require_control_unlocked)])
+    async def api_desk_ai_action(payload: AiActionRequest) -> dict[str, Any]:
+        def _exec() -> dict[str, Any]:
+            if payload.app.strip():
+                try:
+                    open_or_focus_app(payload.app.strip(), config)
+                    import time as _t
+                    _t.sleep(0.35)
+                except Exception:
+                    pass
+            return click_dialog_action("deny" if payload.intent == "deny" else "allow")
+
+        return await asyncio.to_thread(_exec)
+
+    @app.get("/api/desk/markets", dependencies=[Depends(require_user)])
+    async def api_desk_markets() -> dict[str, Any]:
+        return await get_markets_crypto()
+
+    @app.get("/api/desk/news", dependencies=[Depends(require_user)])
+    async def api_desk_news() -> dict[str, Any]:
+        return await get_hacker_news(5)
+
     def _safe_integrations_view() -> dict[str, Any]:
         integ = config.integrations or {}
         obs = integ.get("obs") or {}
@@ -1348,7 +1403,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                         "latest_webhook": events[0] if events else None,
                     }
                 )
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(2.5)
 
         sender_task = asyncio.create_task(telemetry_loop())
         try:
@@ -1358,7 +1413,9 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                 if control_lock.remote_locked:
                     continue
                 mtype = msg.get("type")
-                if mtype == "mouse_move":
+                if mtype == "m":
+                    move_mouse_relative(int(msg.get("x", 0)), int(msg.get("y", 0)))
+                elif mtype == "mouse_move":
                     move_mouse_relative(int(msg.get("dx", 0)), int(msg.get("dy", 0)))
                 elif mtype == "mouse_click":
                     dbl = bool(msg.get("double", False))
@@ -1406,17 +1463,18 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         settings = {
             "active": False,
             "monitor": 1,
-            "fps": 15,
-            "quality": 55,
-            "width": 1100,
+            "fps": 20,
+            "quality": 45,
+            "width": 900,
             "use_ack": False,
             "zoom": 1.0,
             "cx": 0.5,
             "cy": 0.5,
             "follow_cursor": False,
         }
-        max_in_flight = 3
+        max_in_flight = 4
         in_flight = 0
+        adaptive_scale = 1.0
         window_open = asyncio.Event()
         window_open.set()
         last_roi: dict[str, float] = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0}
@@ -1441,9 +1499,9 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                 if "monitor" in msg:
                     settings["monitor"] = int(msg["monitor"])
                 if "fps" in msg:
-                    settings["fps"] = max(1, min(25, int(msg["fps"])))
+                    settings["fps"] = max(1, min(30, int(msg["fps"])))
                 if "quality" in msg:
-                    settings["quality"] = max(25, min(90, int(msg["quality"])))
+                    settings["quality"] = max(22, min(90, int(msg["quality"])))
                 if "width" in msg:
                     settings["width"] = max(480, min(1920, int(msg["width"])))
                 if "zoom" in msg:
@@ -1462,18 +1520,21 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     if settings["use_ack"] and in_flight >= max_in_flight:
                         window_open.clear()
                         try:
-                            await asyncio.wait_for(window_open.wait(), timeout=1.2)
+                            await asyncio.wait_for(window_open.wait(), timeout=0.9)
                         except asyncio.TimeoutError:
                             in_flight = 0
                             window_open.set()
-                    t0 = asyncio.get_running_loop().time()
+                    loop = asyncio.get_running_loop()
+                    t0 = loop.time()
+                    eff_q = max(24, int(round(settings["quality"] * (0.72 + 0.28 * adaptive_scale))))
+                    eff_w = max(640, int(round(settings["width"] * (0.78 + 0.22 * adaptive_scale))))
                     try:
                         if settings["zoom"] > 1.02:
                             frame, roi = await asyncio.to_thread(
                                 capture_screen_frame,
                                 settings["monitor"],
-                                settings["quality"],
-                                settings["width"],
+                                eff_q,
+                                eff_w,
                                 settings["zoom"],
                                 settings["cx"],
                                 settings["cy"],
@@ -1483,8 +1544,8 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                             frame = await asyncio.to_thread(
                                 capture_screen_jpeg,
                                 settings["monitor"],
-                                settings["quality"],
-                                settings["width"],
+                                eff_q,
+                                eff_w,
                             )
                             roi = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0, "cx": 0.5, "cy": 0.5}
 
@@ -1496,8 +1557,15 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                             in_flight += 1
                             if in_flight >= max_in_flight:
                                 window_open.clear()
+                        t_send = loop.time()
                         await websocket.send_bytes(frame)
-                        remaining = (1.0 / settings["fps"]) - (asyncio.get_running_loop().time() - t0)
+                        send_dt = loop.time() - t_send
+                        if send_dt > 0.07:
+                            adaptive_scale = max(0.35, adaptive_scale - 0.12)
+                        elif send_dt < 0.025 and adaptive_scale < 1.0:
+                            adaptive_scale = min(1.0, adaptive_scale + 0.06)
+
+                        remaining = (1.0 / settings["fps"]) - (loop.time() - t0)
                         if remaining > 0.004:
                             await asyncio.sleep(remaining)
                     except ScreenCaptureError as exc:

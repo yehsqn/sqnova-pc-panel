@@ -24,6 +24,9 @@
     touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.0, Math.min(5.0, savedSens)) : 2.6,
     historyCpu: [],
     historyRam: [],
+    historyGpu: [],
+    historyNetDown: [],
+    historyNetUp: [],
     lastNetSample: null,
     downSpeedStr: "0 KB/s",
     upSpeedStr: "0 KB/s",
@@ -511,6 +514,10 @@
         const upSpeed = (sys.network.bytes_sent - state.lastNetSample.sent) / dtSec;
         state.downSpeedStr = formatSpeed(downSpeed);
         state.upSpeedStr = formatSpeed(upSpeed);
+        state.historyNetDown.push(Math.max(0, downSpeed / 1024));
+        state.historyNetUp.push(Math.max(0, upSpeed / 1024));
+        if (state.historyNetDown.length > 30) state.historyNetDown.shift();
+        if (state.historyNetUp.length > 30) state.historyNetUp.shift();
         if ($("net-down-val")) $("net-down-val").textContent = state.downSpeedStr;
         if ($("net-up-val")) $("net-up-val").textContent = state.upSpeedStr;
       }
@@ -520,6 +527,10 @@
         netTotals.innerHTML = `<span>Toplam Alınan: ${formatBytes(sys.network.bytes_recv)}</span><span>Toplam Gönderilen: ${formatBytes(sys.network.bytes_sent)}</span>`;
       }
     }
+
+    const gpuPct = sys.gpu && sys.gpu.available ? Number(sys.gpu.util_percent) || 0 : 0;
+    state.historyGpu.push(gpuPct);
+    if (state.historyGpu.length > 30) state.historyGpu.shift();
 
     renderCoreChips(sys.cpu.per_core);
     renderDisks(sys.disks);
@@ -575,9 +586,10 @@
     window.dispatchEvent(new CustomEvent("sqnova:telemetry", { detail: state.lastTelemetry }));
   }
 
-  // Screen streaming (with iOS Safari typed Blob, sliding-window ACK, ROI zoom & HTTP fallback)
+  // Screen streaming (hardware canvas ImageBitmap + immediate pipelined ACK + ROI zoom)
   const QUALITY_PRESETS = {
-    mobile: { quality: 45, width: 900 },
+    ultra: { quality: 34, width: 720 },
+    mobile: { quality: 44, width: 900 },
     balanced: { quality: 58, width: 1150 },
     high: { quality: 75, width: 1440 },
   };
@@ -596,13 +608,15 @@
   }
 
   if (isRemoteOrigin()) {
-    if ($("quality-select")) $("quality-select").value = "mobile";
-    if ($("fps-select")) $("fps-select").value = "15";
+    if ($("quality-select")) $("quality-select").value = "ultra";
+    if ($("fps-select")) $("fps-select").value = "20";
   }
 
   let screenWatchdogTimer = null;
   let httpFallbackActive = false;
   let httpFallbackTimer = null;
+  let canvasDecodeBusy = false;
+  let pendingCanvasBlob = null;
 
   function stopHttpScreenFallback() {
     clearTimeout(screenWatchdogTimer);
@@ -610,6 +624,14 @@
     clearTimeout(httpFallbackTimer);
     httpFallbackTimer = null;
     httpFallbackActive = false;
+  }
+
+  function sendScreenAck() {
+    if (state.screenWs && state.screenWs.readyState === WebSocket.OPEN && state.streaming) {
+      try {
+        state.screenWs.send(JSON.stringify({ type: "ack" }));
+      } catch (_) {}
+    }
   }
 
   function recordScreenFrameTick() {
@@ -625,32 +647,75 @@
     }
   }
 
-  function renderScreenBlob(blob) {
+  async function drawBlobOnCanvas(blob) {
+    const canvas = $("screen-canvas");
+    if (!canvas || typeof createImageBitmap !== "function") return false;
+    if (canvasDecodeBusy) {
+      pendingCanvasBlob = blob;
+      return true;
+    }
+    canvasDecodeBusy = true;
+    try {
+      const bmp = await createImageBitmap(blob);
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (ctx) ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      canvas.classList.remove("hidden");
+      if ($("screen-img")) $("screen-img").classList.add("hidden");
+      if ($("screen-placeholder")) $("screen-placeholder").classList.add("hidden");
+      recordScreenFrameTick();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      canvasDecodeBusy = false;
+      if (pendingCanvasBlob) {
+        const next = pendingCanvasBlob;
+        pendingCanvasBlob = null;
+        drawBlobOnCanvas(next);
+      }
+    }
+  }
+
+  function renderScreenBlob(blob, fromWs = true) {
+    if (fromWs) sendScreenAck();
+    const canvas = $("screen-canvas");
+    if (canvas && typeof createImageBitmap === "function") {
+      drawBlobOnCanvas(blob).then((ok) => {
+        if (ok) return;
+        fallbackImgRender(blob);
+      });
+      return;
+    }
+    fallbackImgRender(blob);
+  }
+
+  function fallbackImgRender(blob) {
     const url = URL.createObjectURL(blob);
     const img = $("screen-img");
-    const ackFrame = () => {
+    const done = () => {
       if (state.lastBlobUrl && state.lastBlobUrl !== url) {
         URL.revokeObjectURL(state.lastBlobUrl);
       }
       state.lastBlobUrl = url;
       recordScreenFrameTick();
-      if (state.screenWs && state.screenWs.readyState === WebSocket.OPEN && state.streaming) {
-        try {
-          state.screenWs.send(JSON.stringify({ type: "ack" }));
-        } catch (_) {}
-      }
     };
-    img.onload = ackFrame;
-    img.onerror = ackFrame;
+    img.onload = done;
+    img.onerror = done;
     img.src = url;
     img.classList.remove("hidden");
+    if ($("screen-canvas")) $("screen-canvas").classList.add("hidden");
     $("screen-placeholder").classList.add("hidden");
   }
 
   async function runHttpFallbackLoop() {
     if (!state.streaming || !httpFallbackActive) return;
     const mon = Number($("monitor-select").value || 1);
-    const fps = Math.max(1, Math.min(8, Number($("fps-select").value || 15)));
+    const fps = Math.max(1, Math.min(8, Number($("fps-select").value || 20)));
     const preset = getActiveStreamPreset();
     const token = getSavedToken();
     try {
@@ -664,11 +729,12 @@
       if (res.ok && state.streaming && httpFallbackActive) {
         const rawBlob = await res.blob();
         const typedBlob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: "image/jpeg" });
-        renderScreenBlob(typedBlob);
+        renderScreenBlob(typedBlob, false);
       } else if (res.status === 503) {
         const errData = await res.json().catch(() => null);
         if (errData && errData.detail) {
           $("screen-img").classList.add("hidden");
+          if ($("screen-canvas")) $("screen-canvas").classList.add("hidden");
           $("screen-placeholder").textContent = errData.detail;
           $("screen-placeholder").classList.remove("hidden");
         }
@@ -720,6 +786,7 @@
           }
           if (msg.error) {
             $("screen-img").classList.add("hidden");
+            if ($("screen-canvas")) $("screen-canvas").classList.add("hidden");
             $("screen-placeholder").textContent = msg.error;
             $("screen-placeholder").classList.remove("hidden");
           }
@@ -759,7 +826,7 @@
         JSON.stringify({
           active,
           monitor: Number($("monitor-select").value || 1),
-          fps: Number($("fps-select").value || 15),
+          fps: Number($("fps-select").value || 20),
           quality: preset.quality,
           width: preset.width,
           use_ack: true,
@@ -776,7 +843,7 @@
     const badge = $("live-fps-badge");
     if (!badge) return;
     if (state.streaming) {
-      const curFps = state.fpsTimes.length ? state.fpsTimes.length : Number($("fps-select").value || 15);
+      const curFps = state.fpsTimes.length ? state.fpsTimes.length : Number($("fps-select").value || 20);
       badge.textContent = `${curFps} FPS`;
     } else {
       badge.textContent = "Duraklatıldı";
@@ -1072,14 +1139,20 @@
     captureSingleShot();
   });
 
-  // Tap, long-press, and 2-finger scroll directly on the live screen
+  // Tap, long-press, pinch-zoom, and 2-finger scroll directly on live screen (canvas + img)
   const screenImg = $("screen-img");
+  const screenCanvas = $("screen-canvas");
   let screenTouchStart = null;
   let screenTwoFingerY = null;
   let screenTwoFingerTap = false;
   let screenLongPressTimer = null;
   let screenLongPressed = false;
   let lastScreenTouchAt = 0;
+
+  function activeScreenSurface() {
+    if (screenCanvas && !screenCanvas.classList.contains("hidden")) return screenCanvas;
+    return screenImg;
+  }
 
   function showTapRipple(clientX, clientY) {
     const box = $("screen-box");
@@ -1097,8 +1170,9 @@
       toast("Kontrol devre dışı (İzleme Modu)", true);
       return;
     }
-    const rect = screenImg.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const surface = activeScreenSurface();
+    const rect = surface ? surface.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const relY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
     const roi = state.screenRoi || { left: 0, top: 0, w: 1, h: 1 };
@@ -1122,119 +1196,121 @@
   let pinchStartZoom = 1.0;
   let panLastPushAt = 0;
 
-  screenImg.addEventListener("touchstart", (e) => {
-    e.preventDefault();
-    lastScreenTouchAt = Date.now();
-    clearTimeout(screenLongPressTimer);
-    screenLongPressed = false;
+  [screenImg, screenCanvas].filter(Boolean).forEach((surface) => {
+    surface.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      lastScreenTouchAt = Date.now();
+      clearTimeout(screenLongPressTimer);
+      screenLongPressed = false;
 
-    if (e.touches.length === 1) {
-      const t = e.touches[0];
-      screenTouchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, moved: false };
-      screenTwoFingerTap = false;
-      pinchStartDist = null;
-      screenLongPressTimer = setTimeout(() => {
-        if (screenTouchStart && !screenTouchStart.moved) {
-          screenLongPressed = true;
-          triggerScreenTap(t.clientX, t.clientY, "right", false);
-        }
-      }, 450);
-    } else if (e.touches.length === 2) {
-      screenTouchStart = null;
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchStartDist = Math.hypot(dx, dy);
-      pinchStartZoom = state.zoom;
-      screenTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      screenTwoFingerTap = true;
-    } else if (e.touches.length === 3 && $("screen-box").classList.contains("pseudo-fullscreen")) {
-      screenTouchStart = null;
-      screenTwoFingerTap = false;
-      setPseudoFullscreen(false);
-    }
-  }, { passive: false });
-
-  screenImg.addEventListener("touchmove", (e) => {
-    e.preventDefault();
-    if (e.touches.length === 1 && screenTouchStart) {
-      const t = e.touches[0];
-      const totalDx = t.clientX - screenTouchStart.x;
-      const totalDy = t.clientY - screenTouchStart.y;
-      if (Math.hypot(totalDx, totalDy) > 12) {
-        screenTouchStart.moved = true;
-        clearTimeout(screenLongPressTimer);
-      }
-      if (screenTouchStart.moved && state.zoom > 1.05) {
-        const rect = screenImg.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          const stepDx = t.clientX - screenTouchStart.lastX;
-          const stepDy = t.clientY - screenTouchStart.lastY;
-          screenTouchStart.lastX = t.clientX;
-          screenTouchStart.lastY = t.clientY;
-          if (state.followCursor) {
-            state.followCursor = false;
-            syncZoomControls();
-          }
-          const roi = state.screenRoi || { w: 1, h: 1 };
-          state.zoomCx = Math.max(0, Math.min(1, state.zoomCx - (stepDx / rect.width) * roi.w));
-          state.zoomCy = Math.max(0, Math.min(1, state.zoomCy - (stepDy / rect.height) * roi.h));
-          const now = Date.now();
-          if (now - panLastPushAt > 75 && state.streaming) {
-            panLastPushAt = now;
-            pushScreenSettings(true);
-          }
-        }
-      }
-    } else if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      if (pinchStartDist && Math.abs(dist - pinchStartDist) > 16) {
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        screenTouchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, moved: false };
         screenTwoFingerTap = false;
-        const ratio = dist / pinchStartDist;
-        const nextZoom = Math.max(1.0, Math.min(4.0, pinchStartZoom * ratio));
-        const now = Date.now();
-        if (now - panLastPushAt > 90) {
-          panLastPushAt = now;
-          setZoomLevel(nextZoom);
-        }
-        return;
+        pinchStartDist = null;
+        screenLongPressTimer = setTimeout(() => {
+          if (screenTouchStart && !screenTouchStart.moved) {
+            screenLongPressed = true;
+            triggerScreenTap(t.clientX, t.clientY, "right", false);
+          }
+        }, 450);
+      } else if (e.touches.length === 2) {
+        screenTouchStart = null;
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        pinchStartDist = Math.hypot(dx, dy);
+        pinchStartZoom = state.zoom;
+        screenTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        screenTwoFingerTap = true;
+      } else if (e.touches.length === 3 && $("screen-box").classList.contains("pseudo-fullscreen")) {
+        screenTouchStart = null;
+        screenTwoFingerTap = false;
+        setPseudoFullscreen(false);
       }
-      if (screenTwoFingerY !== null) {
-        const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-        const sdy = curY - screenTwoFingerY;
-        if (Math.abs(sdy) > 8) {
+    }, { passive: false });
+
+    surface.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 1 && screenTouchStart) {
+        const t = e.touches[0];
+        const totalDx = t.clientX - screenTouchStart.x;
+        const totalDy = t.clientY - screenTouchStart.y;
+        if (Math.hypot(totalDx, totalDy) > 12) {
+          screenTouchStart.moved = true;
+          clearTimeout(screenLongPressTimer);
+        }
+        if (screenTouchStart.moved && state.zoom > 1.05) {
+          const rect = surface.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const stepDx = t.clientX - screenTouchStart.lastX;
+            const stepDy = t.clientY - screenTouchStart.lastY;
+            screenTouchStart.lastX = t.clientX;
+            screenTouchStart.lastY = t.clientY;
+            if (state.followCursor) {
+              state.followCursor = false;
+              syncZoomControls();
+            }
+            const roi = state.screenRoi || { w: 1, h: 1 };
+            state.zoomCx = Math.max(0, Math.min(1, state.zoomCx - (stepDx / rect.width) * roi.w));
+            state.zoomCy = Math.max(0, Math.min(1, state.zoomCy - (stepDy / rect.height) * roi.h));
+            const now = Date.now();
+            if (now - panLastPushAt > 75 && state.streaming) {
+              panLastPushAt = now;
+              pushScreenSettings(true);
+            }
+          }
+        }
+      } else if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        if (pinchStartDist && Math.abs(dist - pinchStartDist) > 16) {
           screenTwoFingerTap = false;
-          sendControl({ type: "mouse_scroll", delta: Math.round(sdy * -5) });
-          screenTwoFingerY = curY;
+          const ratio = dist / pinchStartDist;
+          const nextZoom = Math.max(1.0, Math.min(4.0, pinchStartZoom * ratio));
+          const now = Date.now();
+          if (now - panLastPushAt > 90) {
+            panLastPushAt = now;
+            setZoomLevel(nextZoom);
+          }
+          return;
+        }
+        if (screenTwoFingerY !== null) {
+          const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const sdy = curY - screenTwoFingerY;
+          if (Math.abs(sdy) > 8) {
+            screenTwoFingerTap = false;
+            sendControl({ type: "mouse_scroll", delta: Math.round(sdy * -5) });
+            screenTwoFingerY = curY;
+          }
         }
       }
-    }
-  }, { passive: false });
+    }, { passive: false });
 
-  screenImg.addEventListener("touchend", (e) => {
-    e.preventDefault();
-    lastScreenTouchAt = Date.now();
-    clearTimeout(screenLongPressTimer);
+    surface.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      lastScreenTouchAt = Date.now();
+      clearTimeout(screenLongPressTimer);
 
-    if (screenTwoFingerTap && e.touches.length === 0) {
-      const t = e.changedTouches[0];
-      triggerScreenTap(t.clientX, t.clientY, "right", false);
-      screenTwoFingerTap = false;
-    } else if (screenTouchStart && !screenTouchStart.moved && !screenLongPressed && e.changedTouches.length === 1) {
-      const t = e.changedTouches[0];
-      triggerScreenTap(t.clientX, t.clientY);
-    }
-    if (e.touches.length === 0) {
-      screenTouchStart = null;
-      screenTwoFingerY = null;
-      pinchStartDist = null;
-    }
-  }, { passive: false });
+      if (screenTwoFingerTap && e.touches.length === 0) {
+        const t = e.changedTouches[0];
+        triggerScreenTap(t.clientX, t.clientY, "right", false);
+        screenTwoFingerTap = false;
+      } else if (screenTouchStart && !screenTouchStart.moved && !screenLongPressed && e.changedTouches.length === 1) {
+        const t = e.changedTouches[0];
+        triggerScreenTap(t.clientX, t.clientY);
+      }
+      if (e.touches.length === 0) {
+        screenTouchStart = null;
+        screenTwoFingerY = null;
+        pinchStartDist = null;
+      }
+    }, { passive: false });
 
-  screenImg.addEventListener("click", (e) => {
-    if (Date.now() - lastScreenTouchAt < 500) return;
-    triggerScreenTap(e.clientX, e.clientY);
+    surface.addEventListener("click", (e) => {
+      if (Date.now() - lastScreenTouchAt < 500) return;
+      triggerScreenTap(e.clientX, e.clientY);
+    });
   });
 
   // High-responsiveness touchpad engine (RAF coalescing + sub-pixel remainder + velocity curve)
@@ -1276,10 +1352,14 @@
   let pendingScroll = 0;
   let padRafId = null;
 
+  let padFlushTimer = null;
+  const padMinIntervalMs = isRemoteOrigin() ? 26 : 12;
+
   function flushPadMotion(force = false) {
     padRafId = null;
-    if (!force && state.controlWs && state.controlWs.bufferedAmount > 4096) {
-      padRafId = requestAnimationFrame(() => flushPadMotion(false));
+    padFlushTimer = null;
+    if (!force && state.controlWs && state.controlWs.bufferedAmount > 2048) {
+      padFlushTimer = setTimeout(() => flushPadMotion(false), padMinIntervalMs);
       return;
     }
 
@@ -1288,7 +1368,7 @@
     if (sendDx !== 0 || sendDy !== 0) {
       remX -= sendDx;
       remY -= sendDy;
-      sendControl({ type: "mouse_move", dx: sendDx, dy: sendDy });
+      sendControl({ type: "m", x: sendDx, y: sendDy });
     }
 
     const sendScroll = Math.trunc(pendingScroll);
@@ -1299,8 +1379,12 @@
   }
 
   function schedulePadFlush() {
-    if (padRafId === null) {
-      padRafId = requestAnimationFrame(() => flushPadMotion(false));
+    if (padFlushTimer === null && padRafId === null) {
+      if (isRemoteOrigin()) {
+        padFlushTimer = setTimeout(() => flushPadMotion(false), padMinIntervalMs);
+      } else {
+        padRafId = requestAnimationFrame(() => flushPadMotion(false));
+      }
     }
   }
 
@@ -2480,6 +2564,7 @@
   }
 
   if ($("voice-open-btn")) $("voice-open-btn").addEventListener("click", openVoiceModal);
+  if ($("pad-voice-btn")) $("pad-voice-btn").addEventListener("click", openVoiceModal);
   if ($("live-voice-btn")) $("live-voice-btn").addEventListener("click", openVoiceModal);
   if ($("voice-close-btn")) $("voice-close-btn").addEventListener("click", closeVoiceModal);
   if ($("voice-modal")) {

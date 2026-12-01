@@ -21,6 +21,12 @@
     docker: null,
     ha: null,
     integrations: null,
+    groupedProcesses: null,
+    aiSessions: null,
+    markets: null,
+    news: null,
+    lastMarketsAt: 0,
+    lastNewsAt: 0,
     wakeLock: null,
     deskFullscreen: false,
     pomodoro: {
@@ -30,6 +36,30 @@
       label: "Odak",
       timer: null,
     },
+    quickTimer: {
+      durationSec: 10 * 60,
+      remainingSec: 10 * 60,
+      running: false,
+      timer: null,
+    },
+    stopwatch: {
+      running: false,
+      elapsedMs: 0,
+      lastTick: 0,
+      count: 0,
+      timer: null,
+    },
+    breathing: {
+      active: false,
+      stepIdx: 0,
+      secLeft: 4,
+      timer: null,
+    },
+    onAir: {
+      active: false,
+      mode: "YAYINDA",
+    },
+    quoteOffset: 0,
     clockInterval: null,
     notesSaveTimer: null,
     lastSlowRefresh: 0,
@@ -164,6 +194,7 @@
       syncMicAndPanicButtons();
       updateMixerWidgets();
       updateMasterAudioWidgets();
+      updateVolumeKnobWidgets();
     } catch (_) {}
   }
 
@@ -193,10 +224,50 @@
     } catch (_) {}
   }
 
+  async function loadGroupedProcesses() {
+    try {
+      const res = await api("/api/processes/grouped?limit=12");
+      deckState.groupedProcesses = res.groups || [];
+      updateTopProcessesWidgets();
+    } catch (_) {}
+  }
+
+  async function loadAiSessions() {
+    try {
+      const res = await api("/api/desk/ai-sessions");
+      deckState.aiSessions = res.sessions || [];
+      updateAiSessionsWidgets();
+    } catch (_) {}
+  }
+
+  async function loadMarkets(force = false) {
+    const now = Date.now();
+    if (!force && deckState.markets && now - deckState.lastMarketsAt < 45000) return;
+    try {
+      deckState.markets = await api("/api/desk/markets");
+      deckState.lastMarketsAt = Date.now();
+      updateMarketsWidgets();
+    } catch (_) {}
+  }
+
+  async function loadNews(force = false) {
+    const now = Date.now();
+    if (!force && deckState.news && now - deckState.lastNewsAt < 90000) return;
+    try {
+      deckState.news = await api("/api/desk/news");
+      deckState.lastNewsAt = Date.now();
+      updateNewsWidgets();
+    } catch (_) {}
+  }
+
   async function loadIntegrationsData() {
     const types = new Set(getActivePageWidgets().map((w) => w.type));
     const tasks = [];
-    if (types.has("weather")) tasks.push(loadWeather());
+    if (types.has("weather") || types.has("forecast_weather") || types.has("clock_hero")) tasks.push(loadWeather());
+    if (types.has("top_processes")) tasks.push(loadGroupedProcesses());
+    if (types.has("ai_sessions")) tasks.push(loadAiSessions());
+    if (types.has("markets_crypto")) tasks.push(loadMarkets());
+    if (types.has("hacker_news")) tasks.push(loadNews());
     if (types.has("obs_deck")) {
       tasks.push(api("/api/integrations/obs/status").then((d) => { deckState.obs = d; updateObsWidgets(); }).catch(() => {}));
     }
@@ -210,7 +281,7 @@
       tasks.push(api("/api/integrations/ha/states").then((d) => { deckState.ha = d; updateHaWidgets(); }).catch(() => {}));
     }
     if (types.has("now_playing")) tasks.push(loadNowPlaying());
-    if (types.has("app_mixer") || types.has("master_audio")) tasks.push(loadAudioSessions());
+    if (types.has("app_mixer") || types.has("master_audio") || types.has("volume_knob")) tasks.push(loadAudioSessions());
     if (types.has("power_plan")) tasks.push(loadPowerPlans());
     if (types.has("macro_pad")) tasks.push(loadMacros());
     await Promise.all(tasks);
@@ -287,6 +358,7 @@
       }
       syncMicAndPanicButtons();
       updateMasterAudioWidgets();
+      updateVolumeKnobWidgets();
       toast(res.muted ? "Acil Sessiz: Hoparlör & Mikrofon kapatıldı" : "Ses & Mikrofon tekrar açıldı");
     } catch (err) {
       toast(err.message, true);
@@ -481,28 +553,45 @@
     openModal("macro-editor-modal");
   }
 
-  // ---- Deck Page Tabs & Visual Layout Editor ----
+  // ---- Deck Page Tabs, Dots, Overview & Visual Layout Editor ----
+  async function switchDeckPage(pageId) {
+    if (!pageId || pageId === deckState.deck.active_page) return;
+    deckState.deck.active_page = pageId;
+    renderDeckPageTabs();
+    renderDeckGrid();
+    await loadIntegrationsData();
+    saveDeckLayout();
+  }
+
   function renderDeckPageTabs() {
     const wrap = $("deck-page-tabs");
-    if (!wrap) return;
     const pages = deckState.deck.pages || [];
     const activeId = deckState.deck.active_page;
-    wrap.innerHTML = pages
-      .map(
-        (pg) =>
-          `<button class="deck-page-tab ${pg.id === activeId ? "active" : ""}" data-deck-page="${esc(pg.id)}" type="button">${esc(pg.name)}</button>`
-      )
-      .join("");
+    if (wrap) {
+      wrap.innerHTML = pages
+        .map(
+          (pg) =>
+            `<button class="deck-page-tab ${pg.id === activeId ? "active" : ""}" data-deck-page="${esc(pg.id)}" type="button">${esc(pg.name)}</button>`
+        )
+        .join("");
 
-    wrap.querySelectorAll("[data-deck-page]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        deckState.deck.active_page = btn.dataset.deckPage;
-        renderDeckPageTabs();
-        renderDeckGrid();
-        await loadIntegrationsData();
-        saveDeckLayout();
+      wrap.querySelectorAll("[data-deck-page]").forEach((btn) => {
+        btn.addEventListener("click", () => switchDeckPage(btn.dataset.deckPage));
       });
-    });
+    }
+
+    const dotsWrap = $("deck-page-dots");
+    if (dotsWrap) {
+      dotsWrap.innerHTML = pages
+        .map(
+          (pg) =>
+            `<button class="deck-dot ${pg.id === activeId ? "active" : ""}" data-deck-dot="${esc(pg.id)}" title="${esc(pg.name)}" type="button"></button>`
+        )
+        .join("");
+      dotsWrap.querySelectorAll("[data-deck-dot]").forEach((dot) => {
+        dot.addEventListener("click", () => switchDeckPage(dot.dataset.deckDot));
+      });
+    }
 
     const editBar = $("deck-edit-bar");
     if (editBar) editBar.classList.toggle("hidden", !deckState.editing);
@@ -513,14 +602,159 @@
     }
   }
 
+  function openDeckOverviewModal() {
+    const grid = $("deck-overview-grid");
+    if (!grid) return;
+    const pages = deckState.deck.pages || [];
+    const activeId = deckState.deck.active_page;
+    grid.innerHTML = pages
+      .map((pg) => {
+        const badges = (pg.widgets || [])
+          .slice(0, 6)
+          .map((w) => {
+            const cat = deckState.catalog.find((c) => c.type === w.type);
+            return `<span class="deck-overview-pill">${esc(cat ? `${cat.icon} ${cat.name}` : w.type)}</span>`;
+          })
+          .join("");
+        return `
+          <button class="deck-overview-card ${pg.id === activeId ? "active" : ""}" data-overview-page="${esc(pg.id)}" type="button">
+            <div class="deck-overview-head">
+              <strong>${esc(pg.name)}</strong>
+              <span class="muted" style="font-size:0.72rem;">${(pg.widgets || []).length} widget</span>
+            </div>
+            <div class="deck-overview-pills">${badges || '<span class="muted">Boş sayfa</span>'}</div>
+          </button>`;
+      })
+      .join("");
+
+    grid.querySelectorAll("[data-overview-page]").forEach((card) => {
+      card.addEventListener("click", async () => {
+        closeModal("deck-overview-modal");
+        await switchDeckPage(card.dataset.overviewPage);
+      });
+    });
+    openModal("deck-overview-modal");
+  }
+
   function widgetBodyHtml(widget) {
     switch (widget.type) {
       case "clock":
         return `
           <div class="clock-time" data-clock-time>--:--:--</div>
           <div class="muted" data-clock-date style="font-size:0.78rem;">--</div>`;
+      case "clock_hero":
+        return `
+          <div class="pb-clock-hero">
+            <div class="pb-clock-digits"><span data-clock-hero-hhmm>--:--</span><span class="pb-clock-sec" data-clock-hero-sec>:--</span></div>
+            <div class="muted" data-clock-date style="font-size:0.84rem; margin-top:4px;">--</div>
+            <div class="pb-clock-badges" data-clock-hero-badges></div>
+          </div>`;
+      case "analog_clock":
+        return `
+          <div class="pb-analog-wrap">
+            <svg viewBox="0 0 120 120" class="pb-analog-svg">
+              <circle cx="60" cy="60" r="54" fill="rgba(255,255,255,0.02)" stroke="rgba(255,255,255,0.16)" stroke-width="2" />
+              <line x1="60" y1="10" x2="60" y2="16" stroke="#38bdf8" stroke-width="2" stroke-linecap="round"/>
+              <line x1="110" y1="60" x2="104" y2="60" stroke="rgba(255,255,255,0.4)" stroke-width="2" stroke-linecap="round"/>
+              <line x1="60" y1="110" x2="60" y2="104" stroke="rgba(255,255,255,0.4)" stroke-width="2" stroke-linecap="round"/>
+              <line x1="10" y1="60" x2="16" y2="60" stroke="rgba(255,255,255,0.4)" stroke-width="2" stroke-linecap="round"/>
+              <line data-ac-h x1="60" y1="60" x2="60" y2="32" stroke="#f8fafc" stroke-width="4" stroke-linecap="round"/>
+              <line data-ac-m x1="60" y1="60" x2="60" y2="20" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round"/>
+              <line data-ac-s x1="60" y1="66" x2="60" y2="16" stroke="#f43f5e" stroke-width="1.4" stroke-linecap="round"/>
+              <circle cx="60" cy="60" r="3.5" fill="#f43f5e"/>
+            </svg>
+            <div class="muted" data-clock-date style="font-size:0.74rem;">--</div>
+          </div>`;
+      case "word_clock":
+        return `
+          <div class="pb-word-clock">
+            <div class="pb-word-main" data-word-clock-text>Saat okunuyor...</div>
+            <div class="muted" data-word-clock-sub style="font-size:0.75rem; margin-top:6px;">--</div>
+          </div>`;
+      case "world_clocks":
+        return `<div class="pb-world-row" data-world-clocks></div>`;
+      case "calendar_month":
+        return `<div data-calendar-month></div>`;
       case "weather":
         return `<div data-weather-body class="muted">Yükleniyor...</div>`;
+      case "forecast_weather":
+        return `<div data-forecast-weather-body class="muted">Hava tahmini yükleniyor...</div>`;
+      case "system_gauges":
+        return `<div data-system-gauges-body class="pb-gauge-grid"><div class="muted">Telemetri bekleniyor...</div></div>`;
+      case "system_charts":
+        return `<div data-system-charts-body class="pb-chart-stack"><div class="muted">Grafikler bekleniyor...</div></div>`;
+      case "top_processes":
+        return `<div data-top-processes-body class="muted">Süreçler yükleniyor...</div>`;
+      case "ai_sessions":
+        return `<div data-ai-sessions-body class="muted">AI oturumları taranıyor...</div>`;
+      case "markets_crypto":
+        return `<div data-markets-body class="muted">Piyasalar yükleniyor...</div>`;
+      case "hacker_news":
+        return `<div data-news-body class="muted">Haberler yükleniyor...</div>`;
+      case "daily_progress":
+        return `<div data-daily-progress-body></div>`;
+      case "quick_timer":
+        return `
+          <div class="pomodoro-wrap">
+            <div class="pomodoro-time" data-qt-time>10:00</div>
+            <div class="row" style="width:100%; justify-content:center; gap:4px;">
+              <button class="btn btn-sm" data-qt-preset="5" type="button">5d</button>
+              <button class="btn btn-sm" data-qt-preset="10" type="button">10d</button>
+              <button class="btn btn-sm" data-qt-preset="15" type="button">15d</button>
+              <button class="btn btn-sm" data-qt-preset="25" type="button">25d</button>
+            </div>
+            <div class="row" style="width:100%; justify-content:center; gap:5px;">
+              <button class="btn btn-primary btn-sm" data-qt-toggle type="button">Başlat</button>
+              <button class="btn btn-sm" data-qt-reset type="button">Sıfırla</button>
+            </div>
+          </div>`;
+      case "stopwatch_counter":
+        return `
+          <div class="pb-sw-wrap">
+            <div class="pb-sw-time" data-sw-time>00:00.0</div>
+            <div class="row" style="gap:5px; justify-content:center;">
+              <button class="btn btn-primary btn-sm" data-sw-toggle type="button">Başlat</button>
+              <button class="btn btn-sm" data-sw-reset type="button">Sıfırla</button>
+            </div>
+            <div class="pb-counter-row">
+              <button class="btn btn-sm btn-icon" data-cnt-delta="-1" type="button">−</button>
+              <span class="pb-counter-val" data-cnt-val>0</span>
+              <button class="btn btn-sm btn-icon" data-cnt-delta="1" type="button">+</button>
+              <button class="btn btn-sm" data-cnt-reset type="button">0</button>
+            </div>
+          </div>`;
+      case "breathing_calm":
+        return `
+          <div class="pb-breath-wrap">
+            <div class="pb-breath-circle" data-breath-circle>
+              <span data-breath-label>4-4-4</span>
+            </div>
+            <button class="btn btn-sm btn-primary" data-breath-toggle type="button" style="margin-top:8px;">Başlat</button>
+          </div>`;
+      case "daily_quote":
+        return `
+          <div class="pb-quote-box">
+            <div class="pb-quote-text" data-quote-text></div>
+            <div class="row" style="justify-content:space-between; margin-top:8px;">
+              <span class="muted" style="font-size:0.74rem;" data-quote-author></span>
+              <button class="btn btn-sm" data-quote-next type="button">↻ Değiştir</button>
+            </div>
+          </div>`;
+      case "on_air_banner":
+        return `
+          <div class="pb-onair-wrap">
+            <button class="pb-onair-pill" data-onair-pill type="button">
+              <span class="pb-onair-dot"></span>
+              <span data-onair-text>YAYIN KAPALI</span>
+            </button>
+            <div class="row" style="justify-content:center; gap:5px; margin-top:8px;">
+              <button class="btn btn-sm" data-onair-mode="YAYINDA" type="button">🔴 Yayın</button>
+              <button class="btn btn-sm" data-onair-mode="TOPLANTIDA" type="button">🎙️ Toplantı</button>
+              <button class="btn btn-sm" data-onair-mode="ODAK" type="button">🎧 Odak</button>
+            </div>
+          </div>`;
+      case "volume_knob":
+        return `<div data-vknob-body></div>`;
       case "pomodoro":
         return `
           <div class="pomodoro-wrap">
@@ -718,6 +952,65 @@
       btn.addEventListener("click", () => resetPomodoro(Number(btn.dataset.pomoPreset)));
     });
 
+    // Bind Quick Timer
+    grid.querySelectorAll("[data-qt-toggle]").forEach((btn) => {
+      btn.addEventListener("click", toggleQuickTimer);
+    });
+    grid.querySelectorAll("[data-qt-reset]").forEach((btn) => {
+      btn.addEventListener("click", () => resetQuickTimer(Math.round(deckState.quickTimer.durationSec / 60)));
+    });
+    grid.querySelectorAll("[data-qt-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => resetQuickTimer(Number(btn.dataset.qtPreset)));
+    });
+
+    // Bind Stopwatch & Counter
+    grid.querySelectorAll("[data-sw-toggle]").forEach((btn) => {
+      btn.addEventListener("click", toggleStopwatch);
+    });
+    grid.querySelectorAll("[data-sw-reset]").forEach((btn) => {
+      btn.addEventListener("click", resetStopwatch);
+    });
+    grid.querySelectorAll("[data-cnt-delta]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        deckState.stopwatch.count += Number(btn.dataset.cntDelta || 0);
+        updateStopwatchWidgets();
+      });
+    });
+    grid.querySelectorAll("[data-cnt-reset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        deckState.stopwatch.count = 0;
+        updateStopwatchWidgets();
+      });
+    });
+
+    // Bind Breathing Calm
+    grid.querySelectorAll("[data-breath-toggle]").forEach((btn) => {
+      btn.addEventListener("click", toggleBreathing);
+    });
+
+    // Bind Daily Quote
+    grid.querySelectorAll("[data-quote-next]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        deckState.quoteOffset += 1;
+        updateQuoteWidgets();
+      });
+    });
+
+    // Bind On-Air Banner
+    grid.querySelectorAll("[data-onair-pill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        deckState.onAir.active = !deckState.onAir.active;
+        updateOnAirWidgets();
+      });
+    });
+    grid.querySelectorAll("[data-onair-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        deckState.onAir.mode = btn.dataset.onairMode || "YAYINDA";
+        deckState.onAir.active = true;
+        updateOnAirWidgets();
+      });
+    });
+
     // Bind Notes
     grid.querySelectorAll("[data-notes-area]").forEach((area) => {
       area.addEventListener("input", () => {
@@ -753,10 +1046,20 @@
     // Populate live sections right after DOM build
     updateClockWidgets();
     updatePomodoroWidgets();
+    updateQuickTimerWidgets();
+    updateStopwatchWidgets();
+    updateBreathingWidgets();
+    updateQuoteWidgets();
+    updateOnAirWidgets();
     updateWeatherWidgets();
     updateTelemetryWidgets(getP() && getP().state ? getP().state.lastTelemetry : null);
+    updateTopProcessesWidgets();
+    updateAiSessionsWidgets();
+    updateMarketsWidgets();
+    updateNewsWidgets();
     updateNowPlayingWidgets();
     updateMasterAudioWidgets();
+    updateVolumeKnobWidgets();
     updateMixerWidgets();
     updateMacroWidgets();
     updatePowerPlanWidgets();
@@ -768,12 +1071,296 @@
   }
 
   // ---- Widget Updaters ----
+  const TR_HOURS = ["sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz", "on", "on bir", "on iki", "on üç", "on dört", "on beş", "on altı", "on yedi", "on sekiz", "on dokuz", "yirmi", "yirmi bir", "yirmi iki", "yirmi üç"];
+  const TR_MINS_TENS = ["", "on", "yirmi", "otuz", "kırk", "elli"];
+  const TR_MINS_ONES = ["", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"];
+
+  function turkishWordTime(now) {
+    const h = TR_HOURS[now.getHours()] || String(now.getHours());
+    const m = now.getMinutes();
+    if (m === 0) return `Saat tam ${h}`;
+    if (m === 30) return `Saat ${h} buçuk`;
+    const mStr = `${TR_MINS_TENS[Math.floor(m / 10)]} ${TR_MINS_ONES[m % 10]}`.trim();
+    return `Saat ${h} ${mStr}`;
+  }
+
+  function buildSparkSvg(values, color, fixedMax = null) {
+    const pts = (values || []).filter((n) => typeof n === "number" && !Number.isNaN(n));
+    const arr = pts.length >= 2 ? pts : [0, pts[0] || 0];
+    const maxV = fixedMax !== null ? fixedMax : Math.max(10, ...arr);
+    const minV = 0;
+    const w = 220;
+    const h = 44;
+    const coords = arr.map((v, idx) => {
+      const x = (idx / Math.max(1, arr.length - 1)) * w;
+      const y = h - 4 - ((Math.max(minV, Math.min(maxV, v)) - minV) / Math.max(1, maxV - minV)) * (h - 8);
+      return [x.toFixed(1), y.toFixed(1)];
+    });
+    const linePath = coords.map((c, i) => `${i === 0 ? "M" : "L"}${c[0]},${c[1]}`).join(" ");
+    const areaPath = `${linePath} L${w},${h} L0,${h} Z`;
+    return `
+      <svg viewBox="0 0 ${w} ${h}" class="pb-spark-svg" preserveAspectRatio="none">
+        <path d="${areaPath}" fill="${color}" fill-opacity="0.18"></path>
+        <path d="${linePath}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+      </svg>`;
+  }
+
   function updateClockWidgets() {
     const now = new Date();
-    const timeStr = now.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    const timeStr = `${hh}:${mm}:${ss}`;
     const dateStr = now.toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long" });
+
     document.querySelectorAll("[data-clock-time]").forEach((el) => { el.textContent = timeStr; });
     document.querySelectorAll("[data-clock-date]").forEach((el) => { el.textContent = dateStr; });
+    document.querySelectorAll("[data-clock-hero-hhmm]").forEach((el) => { el.textContent = `${hh}:${mm}`; });
+    document.querySelectorAll("[data-clock-hero-sec]").forEach((el) => { el.textContent = `:${ss}`; });
+
+    // Clock hero badges (day progress + weather temp pill)
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const dayPct = Math.round(((now.getTime() - dayStart) / 86400000) * 100);
+    const w = deckState.weather;
+    const weatherChip = w && w.available ? `<span class="pb-mini-badge">${esc(w.icon)} ${esc(w.temp_c)}°C</span>` : "";
+    document.querySelectorAll("[data-clock-hero-badges]").forEach((el) => {
+      el.innerHTML = `<span class="pb-mini-badge">Gün %${dayPct}</span>${weatherChip}`;
+    });
+
+    // Analog clock hands
+    const sDeg = now.getSeconds() * 6;
+    const mDeg = now.getMinutes() * 6 + now.getSeconds() * 0.1;
+    const hDeg = (now.getHours() % 12) * 30 + now.getMinutes() * 0.5;
+    document.querySelectorAll("[data-ac-h]").forEach((el) => { el.setAttribute("transform", `rotate(${hDeg} 60 60)`); });
+    document.querySelectorAll("[data-ac-m]").forEach((el) => { el.setAttribute("transform", `rotate(${mDeg} 60 60)`); });
+    document.querySelectorAll("[data-ac-s]").forEach((el) => { el.setAttribute("transform", `rotate(${sDeg} 60 60)`); });
+
+    // Word clock
+    document.querySelectorAll("[data-word-clock-text]").forEach((el) => { el.textContent = turkishWordTime(now); });
+    document.querySelectorAll("[data-word-clock-sub]").forEach((el) => { el.textContent = `${hh}:${mm} • ${dateStr}`; });
+
+    // World clocks
+    document.querySelectorAll("[data-world-clocks]").forEach((el) => {
+      const cities = [
+        { name: "İstanbul", tz: "Europe/Istanbul" },
+        { name: "Londra", tz: "Europe/London" },
+        { name: "New York", tz: "America/New_York" },
+        { name: "Tokyo", tz: "Asia/Tokyo" },
+      ];
+      el.innerHTML = cities
+        .map((c) => {
+          let tStr = "--:--";
+          try {
+            tStr = now.toLocaleTimeString("tr-TR", { timeZone: c.tz, hour: "2-digit", minute: "2-digit" });
+          } catch (_) {}
+          return `<div class="pb-world-cell"><span class="muted">${esc(c.name)}</span><strong>${esc(tStr)}</strong></div>`;
+        })
+        .join("");
+    });
+
+    // Month calendar
+    document.querySelectorAll("[data-calendar-month]").forEach((el) => {
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      const today = now.getDate();
+      const monthTitle = now.toLocaleDateString("tr-TR", { month: "long", year: "numeric" });
+      const firstDay = new Date(year, month, 1).getDay();
+      const padStart = (firstDay + 6) % 7; // Monday first
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const hdrs = ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pa"]
+        .map((d) => `<div class="pb-cal-hdr">${d}</div>`)
+        .join("");
+      let cells = "";
+      for (let i = 0; i < padStart; i++) cells += `<div class="pb-cal-day muted"></div>`;
+      for (let d = 1; d <= daysInMonth; d++) {
+        cells += `<div class="pb-cal-day ${d === today ? "pb-cal-today" : ""}">${d}</div>`;
+      }
+      el.innerHTML = `<div class="pb-cal-title">${esc(monthTitle)}</div><div class="pb-cal-grid">${hdrs}${cells}</div>`;
+    });
+
+    // Daily / Week / Month / Year Progress
+    document.querySelectorAll("[data-daily-progress-body]").forEach((el) => {
+      const yearStart = new Date(now.getFullYear(), 0, 1).getTime();
+      const yearEnd = new Date(now.getFullYear() + 1, 0, 1).getTime();
+      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime();
+      const wd = (now.getDay() + 6) % 7;
+      const weekPct = Math.round(((wd + (now.getHours() / 24)) / 7) * 100);
+      const monthPct = Math.round(((now.getTime() - monthStart) / (monthEnd - monthStart)) * 100);
+      const yearPct = Math.round(((now.getTime() - yearStart) / (yearEnd - yearStart)) * 100);
+      const bars = [
+        { label: "Gün", pct: dayPct, color: "#38bdf8" },
+        { label: "Hafta", pct: weekPct, color: "#818cf8" },
+        { label: "Ay", pct: monthPct, color: "#22c55e" },
+        { label: "Yıl", pct: yearPct, color: "#f59e0b" },
+      ];
+      el.innerHTML = bars
+        .map(
+          (b) => `
+          <div class="pb-prog-item">
+            <div class="row" style="justify-content:space-between; font-size:0.75rem;">
+              <span class="muted">${b.label}</span>
+              <strong>%${b.pct}</strong>
+            </div>
+            <div class="progress-track" style="margin-top:3px;"><div class="progress-fill" style="width:${b.pct}%; background:${b.color};"></div></div>
+          </div>`
+        )
+        .join("");
+    });
+  }
+
+  function updateQuickTimerWidgets() {
+    const qt = deckState.quickTimer;
+    const mins = String(Math.floor(qt.remainingSec / 60)).padStart(2, "0");
+    const secs = String(qt.remainingSec % 60).padStart(2, "0");
+    document.querySelectorAll("[data-qt-time]").forEach((el) => { el.textContent = `${mins}:${secs}`; });
+    document.querySelectorAll("[data-qt-toggle]").forEach((el) => { el.textContent = qt.running ? "Duraklat" : "Başlat"; });
+  }
+
+  function toggleQuickTimer() {
+    const qt = deckState.quickTimer;
+    if (qt.running) {
+      clearInterval(qt.timer);
+      qt.timer = null;
+      qt.running = false;
+      updateQuickTimerWidgets();
+      return;
+    }
+    qt.running = true;
+    qt.timer = setInterval(() => {
+      if (qt.remainingSec > 0) {
+        qt.remainingSec -= 1;
+        updateQuickTimerWidgets();
+      } else {
+        clearInterval(qt.timer);
+        qt.timer = null;
+        qt.running = false;
+        updateQuickTimerWidgets();
+        playChime();
+        toast("Hızlı zamanlayıcı tamamlandı!");
+      }
+    }, 1000);
+    updateQuickTimerWidgets();
+  }
+
+  function resetQuickTimer(mins = 10) {
+    const qt = deckState.quickTimer;
+    clearInterval(qt.timer);
+    qt.timer = null;
+    qt.running = false;
+    qt.durationSec = Math.max(1, mins) * 60;
+    qt.remainingSec = qt.durationSec;
+    updateQuickTimerWidgets();
+  }
+
+  function updateStopwatchWidgets() {
+    const sw = deckState.stopwatch;
+    const totalTenths = Math.floor(sw.elapsedMs / 100);
+    const tenths = totalTenths % 10;
+    const totalSec = Math.floor(totalTenths / 10);
+    const secs = String(totalSec % 60).padStart(2, "0");
+    const mins = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    document.querySelectorAll("[data-sw-time]").forEach((el) => { el.textContent = `${mins}:${secs}.${tenths}`; });
+    document.querySelectorAll("[data-sw-toggle]").forEach((el) => { el.textContent = sw.running ? "Duraklat" : "Başlat"; });
+    document.querySelectorAll("[data-cnt-val]").forEach((el) => { el.textContent = String(sw.count); });
+  }
+
+  function toggleStopwatch() {
+    const sw = deckState.stopwatch;
+    if (sw.running) {
+      clearInterval(sw.timer);
+      sw.timer = null;
+      sw.running = false;
+      updateStopwatchWidgets();
+      return;
+    }
+    sw.running = true;
+    sw.lastTick = performance.now();
+    sw.timer = setInterval(() => {
+      const now = performance.now();
+      sw.elapsedMs += now - sw.lastTick;
+      sw.lastTick = now;
+      updateStopwatchWidgets();
+    }, 100);
+    updateStopwatchWidgets();
+  }
+
+  function resetStopwatch() {
+    const sw = deckState.stopwatch;
+    clearInterval(sw.timer);
+    sw.timer = null;
+    sw.running = false;
+    sw.elapsedMs = 0;
+    updateStopwatchWidgets();
+  }
+
+  const BREATH_PHASES = [
+    { label: "Nefes Al", inhale: true, sec: 4 },
+    { label: "Tut", inhale: true, sec: 4 },
+    { label: "Nefes Ver", inhale: false, sec: 4 },
+  ];
+
+  function updateBreathingWidgets() {
+    const br = deckState.breathing;
+    const ph = BREATH_PHASES[br.stepIdx % BREATH_PHASES.length];
+    document.querySelectorAll("[data-breath-circle]").forEach((el) => {
+      el.classList.toggle("inhale", br.active && ph.inhale);
+    });
+    document.querySelectorAll("[data-breath-label]").forEach((el) => {
+      el.textContent = br.active ? `${ph.label} (${br.secLeft})` : "4-4-4";
+    });
+    document.querySelectorAll("[data-breath-toggle]").forEach((el) => {
+      el.textContent = br.active ? "Durdur" : "Başlat";
+    });
+  }
+
+  function toggleBreathing() {
+    const br = deckState.breathing;
+    if (br.active) {
+      clearInterval(br.timer);
+      br.timer = null;
+      br.active = false;
+      updateBreathingWidgets();
+      return;
+    }
+    br.active = true;
+    br.stepIdx = 0;
+    br.secLeft = BREATH_PHASES[0].sec;
+    br.timer = setInterval(() => {
+      if (br.secLeft > 1) {
+        br.secLeft -= 1;
+      } else {
+        br.stepIdx = (br.stepIdx + 1) % BREATH_PHASES.length;
+        br.secLeft = BREATH_PHASES[br.stepIdx].sec;
+      }
+      updateBreathingWidgets();
+    }, 1000);
+    updateBreathingWidgets();
+  }
+
+  const DAILY_QUOTES = [
+    { q: "Odaklanmak, yüz iyi fikre hayır diyebilmektir.", a: "Steve Jobs" },
+    { q: "Ölçemediğin şeyi iyileştiremezsin.", a: "Peter Drucker" },
+    { q: "Karmaşıklık düşmandır; basit olan hızlanır.", a: "SQNOVA İlkesi" },
+    { q: "Bugün yaptığın küçük adım, yarının büyük otomasyonudur.", a: "Üretkenlik Notu" },
+    { q: "Derin çalışma nadir bulunan bir süper güçtür.", a: "Cal Newport" },
+  ];
+
+  function updateQuoteWidgets() {
+    const dayIdx = Math.floor(Date.now() / 86400000);
+    const item = DAILY_QUOTES[(dayIdx + deckState.quoteOffset) % DAILY_QUOTES.length];
+    document.querySelectorAll("[data-quote-text]").forEach((el) => { el.textContent = `“${item.q}”`; });
+    document.querySelectorAll("[data-quote-author]").forEach((el) => { el.textContent = `— ${item.a}`; });
+  }
+
+  function updateOnAirWidgets() {
+    const oa = deckState.onAir;
+    document.querySelectorAll("[data-onair-pill]").forEach((el) => {
+      el.classList.toggle("live", oa.active);
+    });
+    document.querySelectorAll("[data-onair-text]").forEach((el) => {
+      el.textContent = oa.active ? `${oa.mode} • CANLI` : "YAYIN KAPALI";
+    });
   }
 
   function updatePomodoroWidgets() {
@@ -830,6 +1417,10 @@
       } else if (!w.available) {
         el.innerHTML = `<div class="muted">${esc(w.error || "Hava durumu alınamadı")}</div>`;
       } else {
+        const aqiHtml = w.aqi && w.aqi.available
+          ? `<span class="pb-mini-badge">AQI ${esc(w.aqi.score)} • ${esc(w.aqi.label)}</span>`
+          : "";
+        const moonHtml = w.moon ? `<span class="pb-mini-badge">🌙 ${esc(w.moon.phase_name)} %${esc(w.moon.illum_pct)}</span>` : "";
         el.innerHTML = `
           <div class="weather-hero">
             <span class="weather-ico">${esc(w.icon)}</span>
@@ -838,18 +1429,118 @@
               <div class="muted" style="font-size:0.75rem;">${esc(w.city)} • ${esc(w.condition)}</div>
             </div>
           </div>
-          <div class="muted" style="font-size:0.72rem; margin-top:6px;">Hissedilen ${esc(w.feels_c)}°C • Nem %${esc(w.humidity)}</div>`;
+          <div class="muted" style="font-size:0.72rem; margin-top:6px;">Hissedilen ${esc(w.feels_c)}°C • Nem %${esc(w.humidity)}${w.sunrise ? ` • 🌅 ${esc(w.sunrise)} 🌇 ${esc(w.sunset)}` : ""}</div>
+          ${aqiHtml || moonHtml ? `<div class="pb-clock-badges" style="margin-top:6px;">${aqiHtml}${moonHtml}</div>` : ""}`;
       }
     });
+
+    document.querySelectorAll("[data-forecast-weather-body]").forEach((el) => {
+      if (!w) {
+        el.innerHTML = `<div class="muted">Yükleniyor...</div>`;
+      } else if (!w.available) {
+        el.innerHTML = `<div class="muted">${esc(w.error || "Hava tahmini alınamadı")}</div>`;
+      } else {
+        const hourlyHtml = (w.hourly || [])
+          .slice(0, 6)
+          .map(
+            (h) => `
+            <div class="pb-hourly-cell">
+              <span class="muted">${esc(h.hour)}</span>
+              <span>${esc(h.icon)}</span>
+              <strong>${esc(h.temp)}°</strong>
+            </div>`
+          )
+          .join("");
+        const dailyHtml = (w.daily || [])
+          .slice(0, 5)
+          .map(
+            (d) => `
+            <div class="pb-daily-cell">
+              <span class="muted">${esc((d.date || "").slice(5))}</span>
+              <span>${esc(d.icon)}</span>
+              <strong>${esc(d.max)}°</strong>
+              <span class="muted">${esc(d.min)}°</span>
+            </div>`
+          )
+          .join("");
+        el.innerHTML = `
+          <div class="weather-hero" style="margin-bottom:8px;">
+            <span class="weather-ico">${esc(w.icon)}</span>
+            <div style="flex:1;">
+              <div class="weather-temp">${esc(w.temp_c)}°C <span class="muted" style="font-size:0.8rem;">${esc(w.city)}</span></div>
+              <div class="muted" style="font-size:0.74rem;">${esc(w.condition)} • UV ${esc(w.uv_max ?? "-")} • 🌅 ${esc(w.sunrise || "--")} 🌇 ${esc(w.sunset || "--")}</div>
+            </div>
+            ${w.aqi && w.aqi.available ? `<span class="pb-mini-badge">AQI ${esc(w.aqi.score)}</span>` : ""}
+          </div>
+          ${hourlyHtml ? `<div class="pb-hourly-row">${hourlyHtml}</div>` : ""}
+          ${dailyHtml ? `<div class="pb-daily-row">${dailyHtml}</div>` : ""}`;
+      }
+    });
+    // Also refresh clock_hero temperature pill
+    updateClockWidgets();
+  }
+
+  function buildGaugeCard(label, pct, sub, color) {
+    const val = Math.max(0, Math.min(100, Number(pct) || 0));
+    const r = 24;
+    const circ = 2 * Math.PI * r;
+    const offset = circ - (val / 100) * circ;
+    return `
+      <div class="pb-gauge-card">
+        <div class="pb-gauge-ring-wrap">
+          <svg viewBox="0 0 64 64" class="pb-gauge-svg">
+            <circle cx="32" cy="32" r="${r}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="5" />
+            <circle cx="32" cy="32" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round"
+              stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 32 32)" />
+          </svg>
+          <span class="pb-gauge-center">${Math.round(val)}%</span>
+        </div>
+        <div class="pb-gauge-lbl">${esc(label)}</div>
+        <div class="muted" style="font-size:0.68rem;">${esc(sub)}</div>
+      </div>`;
   }
 
   function updateTelemetryWidgets(t) {
     if (!t || !t.system) return;
     const sys = t.system;
     const p = getP();
+    const cpu = Number(sys.cpu && sys.cpu.percent) || 0;
+    const ram = Number(sys.memory && sys.memory.percent) || 0;
+    const g = sys.gpu;
+    const pg = sys.ping;
+
+    document.querySelectorAll("[data-system-gauges-body]").forEach((el) => {
+      const gpuPct = g && g.available ? Number(g.util_percent) || 0 : 0;
+      const diskPct = sys.disks && sys.disks[0] ? Number(sys.disks[0].percent) || 0 : 0;
+      el.innerHTML = [
+        buildGaugeCard("CPU", cpu, `${sys.cpu.count_logical || "?"} çekirdek`, "#38bdf8"),
+        buildGaugeCard("RAM", ram, `${sys.memory.used_gb}/${sys.memory.total_gb} GB`, "#818cf8"),
+        buildGaugeCard("GPU", gpuPct, g && g.available ? `${g.temp_c}°C • ${g.power_w ?? "-"}W` : "Yok", "#22c55e"),
+        buildGaugeCard(sys.disks && sys.disks[0] ? "Disk" : "Ping", sys.disks && sys.disks[0] ? diskPct : Math.min(100, (pg && pg.ms) || 0), pg && pg.ok && pg.ms !== null ? `Ping ${pg.ms} ms` : `${diskPct}% dolu`, "#f59e0b"),
+      ].join("");
+    });
+
+    document.querySelectorAll("[data-system-charts-body]").forEach((el) => {
+      const hCpu = (p && p.state && p.state.historyCpu) || [cpu];
+      const hRam = (p && p.state && p.state.historyRam) || [ram];
+      const hGpu = (p && p.state && p.state.historyGpu) || [g && g.available ? g.util_percent : 0];
+      const hNet = (p && p.state && p.state.historyNetDown) || [0];
+      el.innerHTML = `
+        <div class="pb-chart-card">
+          <div class="pb-chart-head"><span>⚡ CPU</span><strong>%${cpu}</strong></div>
+          ${buildSparkSvg(hCpu, "#38bdf8", 100)}
+        </div>
+        <div class="pb-chart-card">
+          <div class="pb-chart-head"><span>🧠 RAM</span><strong>%${ram} (${esc(sys.memory.used_gb)} GB)</strong></div>
+          ${buildSparkSvg(hRam, "#818cf8", 100)}
+        </div>
+        <div class="pb-chart-card">
+          <div class="pb-chart-head"><span>${g && g.available ? "🎮 GPU" : "🌐 İndirme"}</span><strong>${g && g.available ? `%${g.util_percent} • ${g.temp_c}°C` : esc(t.downSpeed || "0 KB/s")}</strong></div>
+          ${g && g.available ? buildSparkSvg(hGpu, "#22c55e", 100) : buildSparkSvg(hNet, "#f59e0b", null)}
+        </div>`;
+    });
+
     document.querySelectorAll("[data-cpu-ram-body]").forEach((el) => {
-      const cpu = Number(sys.cpu && sys.cpu.percent) || 0;
-      const ram = Number(sys.memory && sys.memory.percent) || 0;
       el.innerHTML = `
         <div class="deck-stat-pair">
           <div><span class="muted" style="font-size:0.72rem;">CPU</span><strong>${cpu}%</strong></div>
@@ -861,15 +1552,13 @@
     });
 
     document.querySelectorAll("[data-gpu-ping-body]").forEach((el) => {
-      const g = sys.gpu;
-      const pg = sys.ping;
       el.innerHTML = `
         <div class="deck-stat-pair">
           <div><span class="muted" style="font-size:0.72rem;">GPU</span><strong>${g && g.available ? `${g.util_percent}%` : "Yok"}</strong></div>
           <div><span class="muted" style="font-size:0.72rem;">Ping</span><strong>${pg && pg.ok && pg.ms !== null ? `${pg.ms} ms` : "--"}</strong></div>
         </div>
         <div class="muted" style="font-size:0.73rem; margin-top:6px;">
-          ${g && g.available ? `${esc(g.temp_c)}°C • ${esc(g.mem_used_mb)}/${esc(g.mem_total_mb)} MB` : "NVIDIA GPU algılanmadı"}
+          ${g && g.available ? `${esc(g.temp_c)}°C • ${esc(g.mem_used_mb)}/${esc(g.mem_total_mb)} MB${g.power_w != null ? ` • ${esc(g.power_w)}W` : ""}` : "NVIDIA GPU algılanmadı"}
         </div>`;
     });
 
@@ -889,6 +1578,283 @@
       deckState.webhooks = [latestWh, ...deckState.webhooks].slice(0, 30);
       updateWebhookWidgets();
     }
+  }
+
+  function openProcGroupModal(group) {
+    if (!group) return;
+    $("proc-group-title").textContent = `${group.name} (${group.count} süreç)`;
+    $("proc-group-sub").textContent = `Toplam CPU %${group.cpu} • RAM ${group.memory_mb} MB`;
+    const killAllBtn = $("proc-group-killall");
+    if (killAllBtn) {
+      killAllBtn.disabled = !!group.protected;
+      killAllBtn.onclick = async () => {
+        const pids = (group.pids || []).filter((x) => !x.protected).map((x) => x.pid);
+        if (!pids.length) return;
+        try {
+          const res = await api("/api/processes/group-kill", {
+            method: "POST",
+            body: JSON.stringify({ pids }),
+          });
+          toast(`${(res.terminated || []).length} süreç sonlandırıldı`);
+          closeModal("proc-group-modal");
+          await loadGroupedProcesses();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+
+    const listEl = $("proc-group-pids");
+    if (listEl) {
+      listEl.innerHTML = (group.pids || [])
+        .map(
+          (pr) => `
+          <div class="list-item" style="padding:8px 10px;">
+            <div class="list-item-main">
+              <div class="list-item-title">PID ${esc(pr.pid)} — ${esc(pr.name)}</div>
+              <div class="list-item-sub">CPU %${esc(pr.cpu)} • RAM ${esc(pr.memory_mb)} MB</div>
+            </div>
+            <button class="btn btn-danger btn-sm" data-single-kill="${esc(pr.pid)}" ${pr.protected ? "disabled" : ""} type="button">Kapat</button>
+          </div>`
+        )
+        .join("");
+      listEl.querySelectorAll("[data-single-kill]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(`/api/processes/${encodeURIComponent(btn.dataset.singleKill)}/kill`, { method: "POST" });
+            toast("Süreç sonlandırıldı");
+            await loadGroupedProcesses();
+            const updated = (deckState.groupedProcesses || []).find((g) => g.exe === group.exe);
+            if (updated) openProcGroupModal(updated);
+            else closeModal("proc-group-modal");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    }
+    openModal("proc-group-modal");
+  }
+
+  function updateTopProcessesWidgets() {
+    const groups = deckState.groupedProcesses;
+    document.querySelectorAll("[data-top-processes-body]").forEach((el) => {
+      if (!groups) {
+        el.innerHTML = `<div class="muted">Süreçler taranıyor...</div>`;
+        return;
+      }
+      if (!groups.length) {
+        el.innerHTML = `<div class="muted">Listelenecek süreç bulunamadı.</div>`;
+        return;
+      }
+      el.innerHTML = groups
+        .slice(0, 8)
+        .map(
+          (g, idx) => `
+          <button class="pb-proc-row" data-proc-idx="${idx}" type="button">
+            <span class="pb-proc-name">${esc(g.name)}</span>
+            ${g.count > 1 ? `<span class="pb-proc-badge">x${g.count}</span>` : ""}
+            <span class="muted" style="font-size:0.74rem; margin-left:auto;">${esc(g.memory_mb)} MB • %${esc(g.cpu)}</span>
+          </button>`
+        )
+        .join("");
+
+      el.querySelectorAll("[data-proc-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const g = groups[Number(btn.dataset.procIdx)];
+          if (g) openProcGroupModal(g);
+        });
+      });
+    });
+  }
+
+  function updateAiSessionsWidgets() {
+    const list = deckState.aiSessions;
+    document.querySelectorAll("[data-ai-sessions-body]").forEach((el) => {
+      const rows = (list || [])
+        .map(
+          (s) => `
+          <div class="pb-ai-row">
+            <span class="pb-ai-dot ${s.status === "working" ? "working" : "idle"}"></span>
+            <div style="flex:1; min-width:0;">
+              <div style="font-size:0.82rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(s.app)} — ${esc(s.name)}</div>
+              <div class="muted" style="font-size:0.7rem;">${s.status === "working" ? "Aktif Çalışıyor" : `Son görülme ${s.elapsed_min} dk önce`}</div>
+            </div>
+            <button class="btn btn-sm" data-ai-open="${esc(s.tool)}" type="button">Aç</button>
+          </div>`
+        )
+        .join("");
+
+      el.innerHTML = `
+        <div class="pb-ai-actions">
+          <button class="btn btn-primary btn-sm" data-ai-act="allow" data-ai-app="" type="button">✓ İzin Ver</button>
+          <button class="btn btn-danger btn-sm" data-ai-act="deny" data-ai-app="" type="button">✕ Reddet</button>
+          <button class="btn btn-sm" data-ai-act="allow" data-ai-app="claude" type="button">Claude İzin</button>
+          <button class="btn btn-sm" data-ai-act="allow" data-ai-app="antigravity" type="button">AGY İzin</button>
+        </div>
+        <div class="list" style="max-height:170px; margin-top:8px;">
+          ${rows || '<div class="muted" style="font-size:0.78rem;">Aktif Claude / Antigravity / Cursor oturumu bekleniyor.</div>'}
+        </div>`;
+
+      el.querySelectorAll("[data-ai-act]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await api("/api/desk/ai-action", {
+              method: "POST",
+              body: JSON.stringify({ intent: btn.dataset.aiAct, app: btn.dataset.aiApp || "" }),
+            });
+            toast(res.label || "AI eylemi gönderildi");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+
+      el.querySelectorAll("[data-ai-open]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api("/api/apps/launch", { method: "POST", body: JSON.stringify({ target: btn.dataset.aiOpen }) });
+            toast("Uygulama öne getirildi");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    });
+  }
+
+  function updateMarketsWidgets() {
+    const m = deckState.markets;
+    document.querySelectorAll("[data-markets-body]").forEach((el) => {
+      if (!m) {
+        el.innerHTML = `<div class="muted">Piyasa verisi bekleniyor...</div>`;
+        return;
+      }
+      if (!m.available) {
+        el.innerHTML = `<div class="muted">Piyasa akışı geçici olarak alınamadı.</div>`;
+        return;
+      }
+      const forexHtml = (m.forex || [])
+        .map((fx) => {
+          const up = Number(fx.change_pct) >= 0;
+          return `
+            <div class="pb-mkt-row">
+              <div>
+                <strong>${esc(fx.symbol)}</strong>
+                <div class="${up ? "pb-up" : "pb-down"}" style="font-size:0.72rem;">${up ? "▲" : "▼"} ${esc(fx.change_pct)}%</div>
+              </div>
+              <div style="width:68px; height:24px;">${buildSparkSvg(fx.spark || [], up ? "#22c55e" : "#f43f5e", null)}</div>
+              <strong>₺${esc(fx.price)}</strong>
+            </div>`;
+        })
+        .join("");
+
+      const cryptoHtml = (m.crypto || [])
+        .map((cr) => {
+          const up = Number(cr.change_pct) >= 0;
+          return `
+            <div class="pb-mkt-chip">
+              <span class="muted">${esc(cr.symbol)}</span>
+              <strong>\$${Number(cr.price).toLocaleString("en-US")}</strong>
+              <span class="${up ? "pb-up" : "pb-down"}">${up ? "+" : ""}${esc(cr.change_pct)}%</span>
+            </div>`;
+        })
+        .join("");
+
+      el.innerHTML = `<div class="pb-mkt-grid">${forexHtml}</div>${cryptoHtml ? `<div class="pb-mkt-crypto-row">${cryptoHtml}</div>` : ""}`;
+    });
+  }
+
+  function updateNewsWidgets() {
+    const n = deckState.news;
+    document.querySelectorAll("[data-news-body]").forEach((el) => {
+      if (!n) {
+        el.innerHTML = `<div class="muted">Haberler yükleniyor...</div>`;
+        return;
+      }
+      if (!n.available || !(n.stories || []).length) {
+        el.innerHTML = `<div class="muted">Güncel teknoloji haberi alınamadı.</div>`;
+        return;
+      }
+      el.innerHTML =
+        `<div class="list" style="max-height:210px;">` +
+        n.stories
+          .slice(0, 5)
+          .map(
+            (st) => `
+            <div class="list-item" style="padding:7px 10px;">
+              <div class="list-item-main">
+                <div class="list-item-title" style="font-size:0.8rem;">${esc(st.title)}</div>
+                <div class="list-item-sub">${esc(st.domain || "news.ycombinator.com")} • ▲ ${esc(st.score)} • 💬 ${esc(st.comments)}</div>
+              </div>
+              <button class="btn btn-sm" data-news-open="${esc(st.url)}" type="button">PC Aç</button>
+            </div>`
+          )
+          .join("") +
+        `</div>`;
+
+      el.querySelectorAll("[data-news-open]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api("/api/url", { method: "POST", body: JSON.stringify({ url: btn.dataset.newsOpen }) });
+            toast("Haber PC tarayıcısında açıldı");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    });
+  }
+
+  function updateVolumeKnobWidgets() {
+    const p = getP();
+    const sysVol = $("vol-slider") ? Number($("vol-slider").value || 50) : 50;
+    const sysMuted = !!(p && p.state && p.state.muted);
+    document.querySelectorAll("[data-vknob-body]").forEach((el) => {
+      el.innerHTML = `
+        <div class="pb-vknob-wrap">
+          <div class="pb-vknob-pill">
+            <div class="pb-vknob-fill" style="height:${sysMuted ? 0 : sysVol}%;"></div>
+            <span class="pb-vknob-val">${sysMuted ? "SESSİZ" : `%${sysVol}`}</span>
+          </div>
+          <input class="slider" data-vk-slider type="range" min="0" max="100" value="${sysVol}" style="margin:8px 0;" />
+          <div class="row" style="justify-content:space-between; gap:6px;">
+            <button class="btn btn-sm" data-vk-step="-5" type="button">−5%</button>
+            <button class="btn btn-sm ${sysMuted ? "btn-danger" : ""}" data-vk-mute type="button">${sysMuted ? "🔊 Aç" : "🔇 Sustur"}</button>
+            <button class="btn btn-sm" data-vk-step="5" type="button">+5%</button>
+          </div>
+        </div>`;
+
+      const sl = el.querySelector("[data-vk-slider]");
+      const setVol = async (lvl) => {
+        const clamped = Math.max(0, Math.min(100, lvl));
+        try {
+          const res = await api("/api/audio/volume", { method: "POST", body: JSON.stringify({ level: clamped }) });
+          if ($("vol-slider")) $("vol-slider").value = res.volume;
+          if ($("vol-label")) $("vol-label").textContent = `${res.volume}%`;
+          updateVolumeKnobWidgets();
+          updateMasterAudioWidgets();
+        } catch (_) {}
+      };
+      if (sl) {
+        let deb = null;
+        sl.addEventListener("input", () => {
+          clearTimeout(deb);
+          deb = setTimeout(() => setVol(Number(sl.value)), 90);
+        });
+      }
+      el.querySelectorAll("[data-vk-step]").forEach((btn) => {
+        btn.addEventListener("click", () => setVol(sysVol + Number(btn.dataset.vkStep)));
+      });
+      const mb = el.querySelector("[data-vk-mute]");
+      if (mb) mb.addEventListener("click", async () => {
+        const res = await api("/api/audio/mute", { method: "POST", body: JSON.stringify({}) }).catch(() => null);
+        if (res && p && p.state) p.state.muted = !!res.muted;
+        updateVolumeKnobWidgets();
+        updateMasterAudioWidgets();
+        syncMicAndPanicButtons();
+      });
+    });
   }
 
   function updateNowPlayingWidgets() {
@@ -1298,6 +2264,35 @@
     $("deck-widget-add-btn")?.addEventListener("click", openWidgetCatalogModal);
     $("deck-templates-btn")?.addEventListener("click", openTemplatesModal);
     $("deck-integrations-btn")?.addEventListener("click", openIntegrationsModal);
+    $("deck-overview-btn")?.addEventListener("click", openDeckOverviewModal);
+
+    // Horizontal swipe on Deck Grid to switch PhoneBox pages
+    const deckGrid = $("deck-grid");
+    if (deckGrid) {
+      let sx = 0;
+      let sy = 0;
+      let swiping = false;
+      deckGrid.addEventListener("touchstart", (e) => {
+        if (deckState.editing || e.touches.length !== 1) return;
+        if (e.target && e.target.closest("input, textarea, .slider, button")) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        swiping = true;
+      }, { passive: true });
+      deckGrid.addEventListener("touchend", (e) => {
+        if (!swiping || !e.changedTouches.length) return;
+        swiping = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (Math.abs(dx) < 65 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+        const pages = deckState.deck.pages || [];
+        if (pages.length < 2) return;
+        const idx = pages.findIndex((p) => p.id === deckState.deck.active_page);
+        const cur = idx >= 0 ? idx : 0;
+        const nextIdx = dx < 0 ? (cur + 1) % pages.length : (cur - 1 + pages.length) % pages.length;
+        switchDeckPage(pages[nextIdx].id);
+      }, { passive: true });
+    }
     $("deck-fs-btn")?.addEventListener("click", () => setDeskFullscreen(!deckState.deskFullscreen));
     $("deck-exit-fs-btn")?.addEventListener("click", () => setDeskFullscreen(false));
 

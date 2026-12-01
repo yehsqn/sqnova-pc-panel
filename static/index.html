@@ -8,17 +8,17 @@
   <meta name="apple-mobile-web-app-title" content="sqnova PC" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>sqnova PC Kontrol</title>
-  <link rel="manifest" href="/manifest.json?v=sqnova10" />
-  <link rel="icon" href="/static/icon-192.png?v=sqnova10" type="image/png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova10" />
-  <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova10" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova10" />
+  <link rel="manifest" href="/manifest.json?v=sqnova11" />
+  <link rel="icon" href="/static/icon-192.png?v=sqnova11" type="image/png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova11" />
+  <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova11" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova11" />
 </head>
 <body>
   <!-- PIN Login -->
   <section id="auth-view" class="auth-screen">
     <div class="auth-card">
-      <img src="/static/logo.png?v=sqnova10" alt="sqnova Software" class="auth-logo" />
+      <img src="/static/logo.png?v=sqnova11" alt="sqnova Software" class="auth-logo" />
       <h1>PC Kontrol Paneli</h1>
       <p>Devam etmek için bilgisayar terminalindeki PIN kodunu girin.</p>
       <input id="pin-input" class="pin-input" type="password" inputmode="numeric" maxlength="16" placeholder="••••••" autocomplete="current-password" />
@@ -32,7 +32,7 @@
   <div id="app-view" class="app-shell hidden">
     <header class="topbar">
       <div class="topbar-title">
-        <img src="/static/icon-192.png?v=sqnova10" alt="sqnova" class="topbar-logo" />
+        <img src="/static/icon-192.png?v=sqnova11" alt="sqnova" class="topbar-logo" />
         <span id="pc-name">Bilgisayar</span>
       </div>
       <div class="topbar-actions">
@@ -254,7 +254,7 @@
           <div class="screen-hero-bar">
             <div class="screen-hero-left">
               <h2 class="card-title">Canlı Ekran</h2>
-              <span id="live-fps-badge" class="live-badge">15 FPS</span>
+              <span id="live-fps-badge" class="live-badge">20 FPS</span>
             </div>
             <div class="row">
               <button id="stream-toggle" class="btn btn-danger btn-sm">⏸️ Durdur</button>
@@ -269,14 +269,16 @@
               <select id="fps-select" class="select select-sm select-auto">
                 <option value="5">5 FPS</option>
                 <option value="10">10 FPS</option>
-                <option value="15" selected>15 FPS</option>
-                <option value="20">20 FPS</option>
+                <option value="15">15 FPS</option>
+                <option value="20" selected>20 FPS</option>
                 <option value="25">25 FPS</option>
+                <option value="30">30 FPS</option>
               </select>
             </div>
             <div class="row">
               <span class="muted" style="font-size:0.78rem; white-space:nowrap;">Kalite</span>
               <select id="quality-select" class="select select-sm">
+                <option value="ultra">⚡ Ultra Akıcı (720p)</option>
                 <option value="mobile">Mobil Veri (Hızlı)</option>
                 <option value="balanced" selected>Dengeli</option>
                 <option value="high">Yüksek</option>
@@ -285,6 +287,7 @@
           </div>
 
           <div id="screen-box" class="screen-box">
+            <canvas id="screen-canvas" class="hidden"></canvas>
             <img id="screen-img" class="hidden" alt="PC Ekranı" />
             <button id="fs-fab" class="fs-fab hidden" title="Kontrol Menüsü">⋮</button>
             <div id="fs-toolbar" class="fs-toolbar hidden">
@@ -334,7 +337,10 @@
 
           <div id="live-panel-pad" class="live-subpanel active">
             <div class="pad-header-row">
-              <span class="muted" style="font-size:0.78rem;">İmleç Hızı</span>
+              <div class="row" style="gap:6px;">
+                <span class="muted" style="font-size:0.78rem;">İmleç</span>
+                <button id="pad-voice-btn" class="btn btn-sm" type="button" style="padding:4px 8px; font-size:0.72rem;" title="Sesli Komut">🎙️ Ses</button>
+              </div>
               <div class="segmented segmented-sm">
                 <button class="seg-btn" data-sens="1.6" type="button">Hassas</button>
                 <button class="seg-btn active" data-sens="2.6" type="button">Normal</button>
@@ -418,6 +424,10 @@
           </div>
         </div>
         <div id="deck-grid" class="deck-grid"></div>
+        <div class="deck-dots-bar">
+          <div id="deck-page-dots" class="deck-page-dots"></div>
+          <button id="deck-overview-btn" class="btn btn-sm" type="button" title="Tüm Sayfalar">🗂️ Tümü</button>
+        </div>
       </section>
 
       <!-- Tab 3: Media & Power -->
@@ -900,11 +910,39 @@
     </div>
   </div>
 
+  <!-- Deck All Pages Overview Modal -->
+  <div id="deck-overview-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="card-header" style="margin-bottom: 10px;">
+        <h3 style="margin:0; font-size:1.02rem;">🗂️ Tüm Sayfalar</h3>
+        <button class="btn btn-sm btn-icon" data-close-modal="deck-overview-modal" type="button">✕</button>
+      </div>
+      <div id="deck-overview-grid" class="deck-overview-grid deck-modal-scroll"></div>
+    </div>
+  </div>
+
+  <!-- Grouped Process Detail Modal -->
+  <div id="proc-group-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="card-header" style="margin-bottom: 10px;">
+        <div>
+          <h3 id="proc-group-title" style="margin:0; font-size:1.02rem;">Uygulama İşlemleri</h3>
+          <div id="proc-group-sub" class="muted" style="font-size:0.75rem;">--</div>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button id="proc-group-killall" class="btn btn-danger btn-sm" type="button">Tümünü Kapat</button>
+          <button class="btn btn-sm btn-icon" data-close-modal="proc-group-modal" type="button">✕</button>
+        </div>
+      </div>
+      <div id="proc-group-pids" class="list deck-modal-scroll"></div>
+    </div>
+  </div>
+
   <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Desk Modundan Çık</button>
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova10"></script>
-  <script src="/static/deck.js?v=sqnova10"></script>
+  <script src="/static/app.js?v=sqnova11"></script>
+  <script src="/static/deck.js?v=sqnova11"></script>
 </body>
 </html>

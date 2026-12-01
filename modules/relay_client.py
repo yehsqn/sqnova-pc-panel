@@ -112,6 +112,27 @@ class RelayBridgeClient:
     ) -> None:
         local_url = f"ws://127.0.0.1:{self._local_port}{path}"
         extra_headers = [(k, v) for k, v in headers if k.lower() in ("cookie", "authorization", "user-agent")]
+        is_video = path.startswith("/ws/screen")
+        latest_video: dict[str, bytes | None] = {"frame": None}
+        video_ready = asyncio.Event()
+        pump_stop = asyncio.Event()
+
+        async def _video_sender(sid_hdr: bytes) -> None:
+            while not pump_stop.is_set():
+                await video_ready.wait()
+                video_ready.clear()
+                frame = latest_video["frame"]
+                latest_video["frame"] = None
+                if frame is None:
+                    continue
+                payload = b"\x01" + sid_hdr + frame
+                try:
+                    async with send_lock:
+                        await agent_ws.send(payload)
+                except Exception:
+                    break
+
+        video_task: asyncio.Task[None] | None = None
         try:
             async with websockets.connect(
                 local_url,
@@ -121,16 +142,27 @@ class RelayBridgeClient:
             ) as lws:
                 local_sockets[sid] = lws
                 sid_header = sid.encode("ascii", errors="ignore")[:24].ljust(24, b"\x00")
+                if is_video:
+                    video_task = asyncio.create_task(_video_sender(sid_header))
                 async for frame in lws:
                     if isinstance(frame, str):
                         payload = json.dumps({"t": "ws_text", "id": sid, "data": frame})
+                        async with send_lock:
+                            await agent_ws.send(payload)
+                    elif is_video:
+                        latest_video["frame"] = frame
+                        video_ready.set()
                     else:
                         payload = b"\x01" + sid_header + frame
-                    async with send_lock:
-                        await agent_ws.send(payload)
+                        async with send_lock:
+                            await agent_ws.send(payload)
         except Exception:
             pass
         finally:
+            pump_stop.set()
+            video_ready.set()
+            if video_task is not None:
+                video_task.cancel()
             local_sockets.pop(sid, None)
             try:
                 async with send_lock:

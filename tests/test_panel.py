@@ -1406,3 +1406,115 @@ def test_tray_app_helpers_and_icon_generation(tmp_path: Path, monkeypatch: pytes
     assert ia.is_autostart_enabled() is True
     assert "tray_app.py" in fake_vbs.read_text(encoding="utf-16")
 
+
+def test_grouped_processes_and_ai_sessions_endpoints(test_env, monkeypatch: pytest.MonkeyPatch):
+    import app as app_module
+
+    _, client, cfg = test_env
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    assert login.status_code == 200
+
+    monkeypatch.setattr(
+        app_module,
+        "list_grouped_processes",
+        lambda limit=12: [
+            {
+                "exe": "chrome.exe",
+                "name": "Chrome",
+                "count": 2,
+                "cpu": 12.4,
+                "memory_mb": 420.5,
+                "protected": False,
+                "pids": [
+                    {"pid": 101, "name": "chrome.exe", "cpu": 8.0, "memory_mb": 300.0, "protected": False},
+                    {"pid": 102, "name": "chrome.exe", "cpu": 4.4, "memory_mb": 120.5, "protected": False},
+                ],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        app_module,
+        "terminate_process_group",
+        lambda pids: {"terminated": list(pids), "skipped": []},
+    )
+    monkeypatch.setattr(
+        app_module,
+        "list_local_ai_sessions",
+        lambda: [{"id": "claude-1", "tool": "claude", "app": "Claude", "name": "demo", "status": "working", "elapsed_min": 1, "pid": 555}],
+    )
+    opened = []
+    monkeypatch.setattr(app_module, "open_or_focus_app", lambda target, c: opened.append(target) or {"ok": True})
+    monkeypatch.setattr(app_module, "click_dialog_action", lambda intent: {"ok": True, "method": "enter", "label": f"AI {intent}"})
+
+    async def fake_markets():
+        return {
+            "available": True,
+            "forex": [{"symbol": "USD/TRY", "price": 36.12, "change_pct": 0.25, "spark": [36.0, 36.12]}],
+            "crypto": [{"symbol": "BTC", "price": 95000, "change_pct": 1.8}],
+        }
+
+    async def fake_news(limit=5):
+        return {
+            "available": True,
+            "stories": [{"title": "SQNOVA Release", "url": "https://example.com", "score": 99, "comments": 12, "domain": "example.com"}],
+        }
+
+    monkeypatch.setattr(app_module, "get_markets_crypto", fake_markets)
+    monkeypatch.setattr(app_module, "get_hacker_news", fake_news)
+
+    r_proc = client.get("/api/processes/grouped?limit=12")
+    assert r_proc.status_code == 200
+    assert r_proc.json()["groups"][0]["name"] == "Chrome"
+
+    r_kill = client.post("/api/processes/group-kill", json={"pids": [101, 102]})
+    assert r_kill.status_code == 200
+    assert r_kill.json()["terminated"] == [101, 102]
+
+    r_ai = client.get("/api/desk/ai-sessions")
+    assert r_ai.status_code == 200
+    assert r_ai.json()["sessions"][0]["tool"] == "claude"
+
+    r_act = client.post("/api/desk/ai-action", json={"intent": "allow", "app": "claude"})
+    assert r_act.status_code == 200
+    assert r_act.json()["ok"] is True
+    assert opened == ["claude"]
+
+    r_mkt = client.get("/api/desk/markets")
+    assert r_mkt.status_code == 200
+    assert r_mkt.json()["forex"][0]["symbol"] == "USD/TRY"
+
+    r_news = client.get("/api/desk/news")
+    assert r_news.status_code == 200
+    assert r_news.json()["stories"][0]["title"] == "SQNOVA Release"
+
+
+def test_phonebox_pro_template_and_m_cursor_ws(test_env, monkeypatch: pytest.MonkeyPatch):
+    import app as app_module
+    from PIL import Image
+    import modules.screen_input as si
+
+    _, client, cfg = test_env
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    assert login.status_code == 200
+    token = login.json()["token"]
+
+    r_tpl = client.post("/api/deck/template", json={"template_id": "phonebox_pro"})
+    assert r_tpl.status_code == 200
+    deck = r_tpl.json()["deck"]
+    assert len(deck["pages"]) == 6
+    all_types = {w["type"] for pg in deck["pages"] for w in pg.get("widgets", [])}
+    for req in ("clock_hero", "system_gauges", "ai_sessions", "top_processes", "markets_crypto"):
+        assert req in all_types
+
+    moves = []
+    monkeypatch.setattr(app_module, "move_mouse_relative", lambda dx, dy: moves.append((dx, dy)))
+    with client.websocket_connect(f"/ws/control?token={token}") as ws:
+        ws.send_json({"type": "m", "x": 12, "y": -8})
+        _ = ws.receive_json()
+    assert (12, -8) in moves
+
+    img = Image.new("RGB", (100, 100), (10, 15, 25))
+    si._draw_cursor_on_image(img, {"left": 0, "top": 0, "width": 1920, "height": 1080}, 0, 0, 1920, 1080)
+    assert img.size == (100, 100)
+
+

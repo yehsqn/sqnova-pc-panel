@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import re
 import subprocess
 import time
+from urllib.parse import urlparse
 import uuid
 from typing import Any
 
@@ -18,6 +20,8 @@ import httpx
 import websockets
 
 _WEATHER_CACHE: dict[str, dict[str, Any]] = {}
+_MARKETS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_NEWS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _CONTAINER_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{2,64}$")
 _HA_ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
@@ -46,8 +50,46 @@ _WMO_CODES_TR: dict[int, tuple[str, str]] = {
 }
 
 
+def _compute_moon_phase() -> dict[str, Any]:
+    """Compute lunar illumination percentage and Turkish phase name."""
+    ref = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
+    days = (datetime.now(timezone.utc) - ref).total_seconds() / 86400.0
+    cycle = 29.53058867
+    phase = (days % cycle) / cycle
+    illum = round((1.0 - math.cos(2.0 * math.pi * phase)) * 50.0)
+    if phase < 0.06 or phase >= 0.94:
+        name = "Yeni Ay"
+    elif phase < 0.22:
+        name = "Hilal (Büyüyen)"
+    elif phase < 0.28:
+        name = "İlk Dördün"
+    elif phase < 0.47:
+        name = "Şişkin Ay"
+    elif phase < 0.53:
+        name = "Dolunay"
+    elif phase < 0.72:
+        name = "Şişkin Ay (Küçülen)"
+    elif phase < 0.78:
+        name = "Son Dördün"
+    else:
+        name = "Küçülen Hilal"
+    return {"phase_name": name, "illum_pct": illum, "phase": round(phase, 3)}
+
+
+def _aqi_label_tr(score: int) -> str:
+    if score <= 20:
+        return "Çok İyi"
+    if score <= 40:
+        return "İyi"
+    if score <= 60:
+        return "Orta"
+    if score <= 80:
+        return "Kötü"
+    return "Sağlıksız"
+
+
 async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
-    """Fetch current weather for a city using Open-Meteo with a 15-minute cache."""
+    """Fetch current, hourly, 5-day forecast, sunrise/sunset, and AQI via Open-Meteo."""
     cleaned = (city or "Istanbul").strip()[:60] or "Istanbul"
     cache_key = cleaned.lower()
     now = time.monotonic()
@@ -56,7 +98,7 @@ async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
         return dict(cached["data"])
 
     try:
-        async with httpx.AsyncClient(timeout=4.5) as client:
+        async with httpx.AsyncClient(timeout=5.5) as client:
             geo = await client.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
                 params={"name": cleaned, "count": 1, "language": "tr", "format": "json"},
@@ -71,19 +113,95 @@ async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
             lon = loc["longitude"]
             resolved_name = str(loc.get("name") or cleaned)
 
-            wx = await client.get(
+            wx_task = client.get(
                 "https://api.open-meteo.com/v1/forecast",
                 params={
                     "latitude": lat,
                     "longitude": lon,
                     "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                    "hourly": "temperature_2m,weather_code",
+                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max",
+                    "forecast_days": 5,
                     "timezone": "auto",
                 },
             )
+            aqi_task = client.get(
+                "https://air-quality-api.open-meteo.com/v1/air-quality",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide",
+                },
+            )
+            wx, aqi_resp = await asyncio.gather(wx_task, aqi_task, return_exceptions=True)
+            if isinstance(wx, Exception):
+                raise wx
             wx.raise_for_status()
-            cur = (wx.json() or {}).get("current") or {}
+            wx_json = wx.json() or {}
+            cur = wx_json.get("current") or {}
             code = int(cur.get("weather_code", 0) or 0)
             desc, icon = _WMO_CODES_TR.get(code, ("Değişken", "🌡️"))
+
+            # Build next 8 hourly slots from current local time
+            hourly_out: list[dict[str, Any]] = []
+            hr = wx_json.get("hourly") or {}
+            hr_times = hr.get("time") or []
+            hr_temps = hr.get("temperature_2m") or []
+            hr_codes = hr.get("weather_code") or []
+            cur_time = str(cur.get("time") or "")
+            start_idx = 0
+            if cur_time and hr_times:
+                for i, t_str in enumerate(hr_times):
+                    if t_str >= cur_time[:13]:
+                        start_idx = i
+                        break
+            for i in range(start_idx, min(len(hr_times), start_idx + 8)):
+                c = int(hr_codes[i] if i < len(hr_codes) else 0)
+                _, ico = _WMO_CODES_TR.get(c, ("", "🌡️"))
+                hourly_out.append(
+                    {
+                        "hour": str(hr_times[i])[11:16],
+                        "temp": round(float(hr_temps[i] if i < len(hr_temps) else 0.0)),
+                        "icon": ico,
+                    }
+                )
+
+            daily_out: list[dict[str, Any]] = []
+            dy = wx_json.get("daily") or {}
+            dy_times = dy.get("time") or []
+            dy_codes = dy.get("weather_code") or []
+            dy_max = dy.get("temperature_2m_max") or []
+            dy_min = dy.get("temperature_2m_min") or []
+            for i in range(min(5, len(dy_times))):
+                c = int(dy_codes[i] if i < len(dy_codes) else 0)
+                _, ico = _WMO_CODES_TR.get(c, ("", "🌡️"))
+                daily_out.append(
+                    {
+                        "date": str(dy_times[i]),
+                        "max": round(float(dy_max[i] if i < len(dy_max) else 0.0)),
+                        "min": round(float(dy_min[i] if i < len(dy_min) else 0.0)),
+                        "icon": ico,
+                    }
+                )
+
+            sunrise = str((dy.get("sunrise") or [""])[0])[11:16]
+            sunset = str((dy.get("sunset") or [""])[0])[11:16]
+            uv_max = round(float((dy.get("uv_index_max") or [0.0])[0] or 0.0), 1)
+
+            aqi_out: dict[str, Any] = {"available": False}
+            if not isinstance(aqi_resp, Exception) and aqi_resp.status_code == 200:
+                aq_cur = (aqi_resp.json() or {}).get("current") or {}
+                score = int(round(float(aq_cur.get("european_aqi", 0) or 0)))
+                aqi_out = {
+                    "available": score > 0 or aq_cur.get("pm2_5") is not None,
+                    "score": score,
+                    "label": _aqi_label_tr(score),
+                    "pm2_5": round(float(aq_cur.get("pm2_5", 0.0) or 0.0), 1),
+                    "pm10": round(float(aq_cur.get("pm10", 0.0) or 0.0), 1),
+                    "o3": round(float(aq_cur.get("ozone", 0.0) or 0.0), 1),
+                    "no2": round(float(aq_cur.get("nitrogen_dioxide", 0.0) or 0.0), 1),
+                }
+
             result = {
                 "available": True,
                 "city": resolved_name,
@@ -93,11 +211,136 @@ async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
                 "wind_kmh": round(float(cur.get("wind_speed_10m", 0.0)), 1),
                 "condition": desc,
                 "icon": icon,
+                "hourly": hourly_out,
+                "daily": daily_out,
+                "sunrise": sunrise,
+                "sunset": sunset,
+                "uv_max": uv_max,
+                "aqi": aqi_out,
+                "moon": _compute_moon_phase(),
             }
             _WEATHER_CACHE[cache_key] = {"ts": now, "data": result}
             return dict(result)
     except Exception as exc:
         return {"available": False, "city": cleaned, "error": f"Hava durumu alınamadı: {exc}"}
+
+
+async def get_markets_crypto() -> dict[str, Any]:
+    """Fetch USD/EUR/GBP -> TRY forex sparklines & BTC/ETH/SOL prices (5-min cache)."""
+    now = time.monotonic()
+    cached = _MARKETS_CACHE.get("data")
+    if cached is not None and (now - float(_MARKETS_CACHE.get("ts", 0.0))) < 300.0:
+        return dict(cached)
+
+    forex_items: list[dict[str, Any]] = []
+    crypto_items: list[dict[str, Any]] = []
+
+    async with httpx.AsyncClient(timeout=4.5) as client:
+        # 1. Forex 10-day series from Frankfurter (ECB)
+        try:
+            end_dt = datetime.now(timezone.utc).date()
+            start_dt = end_dt - timedelta(days=12)
+            fx_resp = await client.get(f"https://api.frankfurter.app/{start_dt.isoformat()}..{end_dt.isoformat()}?from=EUR&to=TRY,USD,GBP")
+            if fx_resp.status_code == 200:
+                rates_map = (fx_resp.json() or {}).get("rates") or {}
+                dates = sorted(rates_map.keys())
+                if dates:
+                    usd_try_hist = [round(rates_map[d]["TRY"] / max(0.0001, rates_map[d]["USD"]), 2) for d in dates if "TRY" in rates_map[d] and "USD" in rates_map[d]]
+                    eur_try_hist = [round(rates_map[d]["TRY"], 2) for d in dates if "TRY" in rates_map[d]]
+                    gbp_try_hist = [round(rates_map[d]["TRY"] / max(0.0001, rates_map[d]["GBP"]), 2) for d in dates if "TRY" in rates_map[d] and "GBP" in rates_map[d]]
+                    for sym, hist in (("USD/TRY", usd_try_hist), ("EUR/TRY", eur_try_hist), ("GBP/TRY", gbp_try_hist)):
+                        if hist:
+                            cur = hist[-1]
+                            prev = hist[-2] if len(hist) > 1 else cur
+                            chg = round(((cur - prev) / max(0.0001, prev)) * 100.0, 2)
+                            forex_items.append({"symbol": sym, "price": cur, "change_pct": chg, "spark": hist})
+        except Exception:
+            pass
+
+        # 2. Crypto via CoinGecko, falling back to Binance public 24h ticker
+        try:
+            cg = await client.get(
+                "https://api.coingecko.com/api/v3/simple/price",
+                params={"ids": "bitcoin,ethereum,solana", "vs_currencies": "usd", "include_24hr_change": "true"},
+            )
+            if cg.status_code == 200:
+                d = cg.json() or {}
+                for cid, sym in (("bitcoin", "BTC"), ("ethereum", "ETH"), ("solana", "SOL")):
+                    if cid in d:
+                        crypto_items.append(
+                            {
+                                "symbol": sym,
+                                "price": round(float(d[cid].get("usd", 0.0)), 2),
+                                "change_pct": round(float(d[cid].get("usd_24h_change", 0.0) or 0.0), 2),
+                            }
+                        )
+        except Exception:
+            pass
+
+        if not crypto_items:
+            try:
+                bn = await client.get(
+                    "https://api.binance.com/api/v3/ticker/24hr",
+                    params={"symbols": '["BTCUSDT","ETHUSDT","SOLUSDT"]'},
+                )
+                if bn.status_code == 200:
+                    for item in bn.json() or []:
+                        sym = str(item.get("symbol") or "").replace("USDT", "")
+                        crypto_items.append(
+                            {
+                                "symbol": sym,
+                                "price": round(float(item.get("lastPrice", 0.0)), 2),
+                                "change_pct": round(float(item.get("priceChangePercent", 0.0)), 2),
+                            }
+                        )
+            except Exception:
+                pass
+
+    result = {"available": bool(forex_items or crypto_items), "forex": forex_items, "crypto": crypto_items}
+    _MARKETS_CACHE["ts"] = now
+    _MARKETS_CACHE["data"] = result
+    return dict(result)
+
+
+async def get_hacker_news(limit: int = 5) -> dict[str, Any]:
+    """Fetch top Hacker News stories (10-min cache)."""
+    now = time.monotonic()
+    cached = _NEWS_CACHE.get("data")
+    if cached is not None and (now - float(_NEWS_CACHE.get("ts", 0.0))) < 600.0:
+        return dict(cached)
+
+    stories: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=4.5) as client:
+            ids_resp = await client.get("https://hacker-news.firebaseio.com/v0/topstories.json")
+            ids_resp.raise_for_status()
+            top_ids = (ids_resp.json() or [])[: max(1, min(limit, 8))]
+            item_resps = await asyncio.gather(
+                *(client.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json") for sid in top_ids),
+                return_exceptions=True,
+            )
+            for resp in item_resps:
+                if isinstance(resp, Exception) or resp.status_code != 200:
+                    continue
+                obj = resp.json() or {}
+                url = str(obj.get("url") or f"https://news.ycombinator.com/item?id={obj.get('id', '')}")
+                dom = urlparse(url).netloc.replace("www.", "")
+                stories.append(
+                    {
+                        "title": str(obj.get("title") or "")[:110],
+                        "url": url,
+                        "score": int(obj.get("score", 0) or 0),
+                        "comments": int(obj.get("descendants", 0) or 0),
+                        "domain": dom or "news.ycombinator.com",
+                    }
+                )
+    except Exception:
+        pass
+
+    result = {"available": bool(stories), "stories": stories}
+    _NEWS_CACHE["ts"] = now
+    _NEWS_CACHE["data"] = result
+    return dict(result)
 
 
 class WebhookStore:

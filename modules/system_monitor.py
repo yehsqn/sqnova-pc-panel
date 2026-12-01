@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import os
 import platform
 import socket
@@ -136,19 +137,39 @@ def get_wol_info() -> dict[str, Any]:
     }
 
 
+def _parse_nvidia_float(raw: str) -> float | None:
+    txt = (raw or "").strip()
+    if not txt or "n/a" in txt.lower() or "not supported" in txt.lower():
+        return None
+    try:
+        return round(float(txt), 1)
+    except ValueError:
+        return None
+
+
 def get_gpu_stats() -> dict[str, Any]:
-    """Query NVIDIA GPU usage, VRAM, and temperature via nvidia-smi with 2s cache."""
+    """Query NVIDIA GPU usage, VRAM, temperature, power, fan, and clock via nvidia-smi."""
     now = time.monotonic()
     cached = _GPU_CACHE.get("data")
     if cached is not None and (now - float(_GPU_CACHE.get("ts", 0.0))) < 2.0:
         return dict(cached)
 
-    fallback = {"available": False, "name": "", "util_percent": 0.0, "mem_used_mb": 0, "mem_total_mb": 0, "temp_c": 0}
+    fallback = {
+        "available": False,
+        "name": "",
+        "util_percent": 0.0,
+        "mem_used_mb": 0,
+        "mem_total_mb": 0,
+        "temp_c": 0,
+        "power_w": None,
+        "fan_percent": None,
+        "clock_mhz": None,
+    }
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -160,6 +181,9 @@ def get_gpu_stats() -> dict[str, Any]:
             first = proc.stdout.strip().splitlines()[0]
             parts = [p.strip() for p in first.split(",")]
             if len(parts) >= 5:
+                pw = _parse_nvidia_float(parts[5]) if len(parts) > 5 else None
+                fan = _parse_nvidia_float(parts[6]) if len(parts) > 6 else None
+                clk = _parse_nvidia_float(parts[7]) if len(parts) > 7 else None
                 result = {
                     "available": True,
                     "name": parts[0],
@@ -167,6 +191,9 @@ def get_gpu_stats() -> dict[str, Any]:
                     "mem_used_mb": int(float(parts[2])),
                     "mem_total_mb": int(float(parts[3])),
                     "temp_c": int(float(parts[4])),
+                    "power_w": pw,
+                    "fan_percent": int(round(fan)) if fan is not None else None,
+                    "clock_mhz": int(round(clk)) if clk is not None else None,
                 }
                 _GPU_CACHE["ts"] = now
                 _GPU_CACHE["data"] = result
@@ -313,3 +340,174 @@ def terminate_process(pid: int) -> dict[str, Any]:
     except psutil.TimeoutExpired:
         proc.kill()
     return {"pid": pid, "name": name, "terminated": True}
+
+
+_FRIENDLY_EXE_MAP = {
+    "code.exe": "Visual Studio Code",
+    "brave.exe": "Brave",
+    "chrome.exe": "Google Chrome",
+    "msedge.exe": "Microsoft Edge",
+    "firefox.exe": "Firefox",
+    "claude.exe": "Claude",
+    "antigravity.exe": "Antigravity",
+    "cursor.exe": "Cursor",
+    "discord.exe": "Discord",
+    "spotify.exe": "Spotify",
+    "node.exe": "Node.js",
+    "python.exe": "Python",
+    "pythonw.exe": "Python",
+    "windowsterminal.exe": "Terminal",
+    "obs64.exe": "OBS Studio",
+    "docker desktop.exe": "Docker Desktop",
+    "steam.exe": "Steam",
+}
+
+
+def list_grouped_processes(limit: int = 12) -> list[dict[str, Any]]:
+    """Aggregate processes by application name (like PhoneBox Top CPU / Procs sheet)."""
+    groups: dict[str, dict[str, Any]] = {}
+    cores = max(1, psutil.cpu_count(logical=True) or 1)
+    for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+        try:
+            info = proc.info
+            raw_name = (info.get("name") or "").strip()
+            if not raw_name or raw_name.lower() in ("system idle process", "system", "registry"):
+                continue
+            low = raw_name.lower()
+            friendly = _FRIENDLY_EXE_MAP.get(low) or (raw_name[:-4] if low.endswith(".exe") else raw_name)
+            mem_info = info.get("memory_info")
+            mem_mb = round(mem_info.rss / (1024**2), 1) if mem_info else 0.0
+            cpu_pct = round((info.get("cpu_percent") or 0.0) / cores, 1)
+            protected = low in PROTECTED_PROCESS_NAMES or info["pid"] == os.getpid()
+
+            grp = groups.get(low)
+            pid_entry = {"pid": info["pid"], "name": raw_name, "cpu": cpu_pct, "memory_mb": mem_mb, "protected": protected}
+            if grp is None:
+                groups[low] = {
+                    "exe": low,
+                    "name": friendly,
+                    "count": 1,
+                    "cpu": cpu_pct,
+                    "memory_mb": mem_mb,
+                    "protected": protected,
+                    "pids": [pid_entry],
+                }
+            else:
+                grp["count"] += 1
+                grp["cpu"] = round(grp["cpu"] + cpu_pct, 1)
+                grp["memory_mb"] = round(grp["memory_mb"] + mem_mb, 1)
+                grp["protected"] = grp["protected"] and protected
+                grp["pids"].append(pid_entry)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    result = list(groups.values())
+    for grp in result:
+        grp["pids"].sort(key=lambda x: (x["memory_mb"], x["cpu"]), reverse=True)
+    result.sort(key=lambda g: (g["memory_mb"] + g["cpu"] * 12), reverse=True)
+    return result[: max(1, min(limit, 40))]
+
+
+def terminate_process_group(pids: list[int]) -> dict[str, Any]:
+    """Safely terminate multiple non-protected PIDs belonging to a process group."""
+    terminated: list[int] = []
+    skipped: list[int] = []
+    for raw_pid in pids[:40]:
+        pid = int(raw_pid)
+        try:
+            terminate_process(pid)
+            terminated.append(pid)
+        except Exception:
+            skipped.append(pid)
+    return {"terminated": terminated, "skipped": skipped}
+
+
+def list_local_ai_sessions() -> list[dict[str, Any]]:
+    """Detect active AI coding apps and recent Claude / Antigravity workspace sessions."""
+    sessions: list[dict[str, Any]] = []
+    now = time.time()
+
+    ai_proc_map = {
+        "claude.exe": ("Claude", "claude"),
+        "antigravity.exe": ("Antigravity", "antigravity"),
+        "cursor.exe": ("Cursor", "cursor"),
+        "codex.exe": ("Codex", "codex"),
+    }
+    seen_tools: set[str] = set()
+    for proc in psutil.process_iter(["pid", "name", "create_time", "cpu_percent"]):
+        try:
+            info = proc.info
+            low = (info.get("name") or "").lower()
+            if low in ai_proc_map and low not in seen_tools:
+                seen_tools.add(low)
+                tool_label, app_key = ai_proc_map[low]
+                elapsed_min = max(1, int((now - float(info.get("create_time") or now)) / 60))
+                active = (info.get("cpu_percent") or 0.0) > 1.5
+                sessions.append(
+                    {
+                        "id": f"proc-{app_key}",
+                        "tool": tool_label,
+                        "app": app_key,
+                        "name": f"{tool_label} Masaüstü",
+                        "status": "working" if active else "idle",
+                        "elapsed_min": elapsed_min,
+                        "pid": info["pid"],
+                    }
+                )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    # Recent Claude Code project folders (~/.claude/projects) modified within 24h
+    claude_dir = Path.home() / ".claude" / "projects"
+    if claude_dir.exists():
+        try:
+            dirs = sorted(
+                (p for p in claude_dir.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:4]
+            for d in dirs:
+                age_min = max(0, int((now - d.stat().st_mtime) / 60))
+                if age_min <= 1440:
+                    proj_name = d.name.replace("--", "/").split("-")[-1] or d.name
+                    sessions.append(
+                        {
+                            "id": f"claude-{d.name[:24]}",
+                            "tool": "Claude Code",
+                            "app": "claude",
+                            "name": proj_name[:28],
+                            "status": "working" if age_min <= 3 else "idle",
+                            "elapsed_min": age_min,
+                            "pid": None,
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Recent Antigravity brain conversations (~/.gemini/antigravity/brain) modified within 24h
+    agy_dir = Path.home() / ".gemini" / "antigravity" / "brain"
+    if agy_dir.exists():
+        try:
+            dirs = sorted(
+                (p for p in agy_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:4]
+            for d in dirs:
+                age_min = max(0, int((now - d.stat().st_mtime) / 60))
+                if age_min <= 1440:
+                    sessions.append(
+                        {
+                            "id": f"agy-{d.name[:12]}",
+                            "tool": "Antigravity",
+                            "app": "antigravity",
+                            "name": f"Oturum {d.name[:8]}",
+                            "status": "working" if age_min <= 2 else "idle",
+                            "elapsed_min": age_min,
+                            "pid": None,
+                        }
+                    )
+        except Exception:
+            pass
+
+    return sessions[:10]
