@@ -92,7 +92,7 @@ def create_relay_app(relay_secret: str | None = None) -> FastAPI:
         except Exception:
             return False
 
-    @app.get("/relay/ping")
+    @app.api_route("/relay/ping", methods=["GET", "HEAD"])
     async def relay_ping() -> dict[str, Any]:
         return {"ok": True, "pc_online": relay_state["agent_ws"] is not None}
 

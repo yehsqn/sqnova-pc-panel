@@ -13,7 +13,9 @@ from config import PanelConfig, load_config
 
 
 @pytest.fixture()
-def test_env(tmp_path: Path):
+def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PANEL_SKIP_SAVE", "1")
+    monkeypatch.setenv("PANEL_CONFIG_PATH", str(tmp_path / "panel_config.json"))
     upload_dir = tmp_path / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     cfg = PanelConfig(

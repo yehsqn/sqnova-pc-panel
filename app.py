@@ -387,7 +387,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             response.headers["Cache-Control"] = "public, max-age=86400"
         return response
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 

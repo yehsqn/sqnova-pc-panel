@@ -2186,14 +2186,29 @@
 
   if ($("relay-save-btn")) {
     $("relay-save-btn").addEventListener("click", async () => {
-      const relay_url = ($("relay-url-input").value || "").trim();
+      const relay_url = ($("relay-url-input").value || "").trim().replace(/\/+$/, "");
       const relay_secret = ($("relay-secret-input").value || "").trim();
       try {
+        let tok = getSavedToken();
+        if (!tok && relay_url) {
+          const tRes = await api("/api/auth/token").catch(() => null);
+          if (tRes && tRes.token) tok = tRes.token;
+        }
         const res = await api("/api/remote/relay-config", {
           method: "POST",
           body: JSON.stringify({ relay_url, relay_secret }),
         });
         renderRemoteState(res);
+        if (relay_url) {
+          let targetOrigin = "";
+          try { targetOrigin = new URL(relay_url).origin; } catch (_) {}
+          if (targetOrigin && targetOrigin !== location.origin) {
+            toast("Render kalıcı sunucusuna yönlendiriliyor...");
+            const nextUrl = tok ? `${relay_url}/#pair_token=${encodeURIComponent(tok)}` : `${relay_url}/`;
+            setTimeout(() => { location.href = nextUrl; }, 1800);
+            return;
+          }
+        }
         toast(relay_url ? "Render rölesi kaydedildi, bağlanılıyor..." : "Render rölesi kapatıldı");
       } catch (err) {
         toast(err.message, true);
