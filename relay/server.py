@@ -114,7 +114,23 @@ def create_relay_app(relay_secret: str | None = None) -> FastAPI:
 
         try:
             while True:
-                raw = await websocket.receive_text()
+                event = await websocket.receive()
+                if event["type"] == "websocket.disconnect":
+                    break
+                raw_bytes = event.get("bytes")
+                if raw_bytes is not None:
+                    if len(raw_bytes) >= 25 and raw_bytes[0] == 1:
+                        sid = raw_bytes[1:25].rstrip(b"\x00").decode("ascii", errors="ignore")
+                        cws = relay_state["client_ws"].get(sid)
+                        if cws is not None:
+                            try:
+                                await cws.send_bytes(raw_bytes[25:])
+                            except Exception:
+                                pass
+                    continue
+                raw = event.get("text")
+                if raw is None:
+                    continue
                 msg = json.loads(raw)
                 mtype = msg.get("t")
                 if mtype == "ping":

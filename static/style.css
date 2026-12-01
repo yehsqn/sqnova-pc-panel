@@ -579,15 +579,49 @@ button, input, select, textarea {
 /* Screen & Touchpad */
 .screen-box {
   position: relative;
+  width: 100%;
   background: #020617;
   border: 1px solid var(--border);
   border-radius: 14px;
   overflow: hidden;
-  min-height: 190px;
+  min-height: 196px;
   display: flex;
   align-items: center;
   justify-content: center;
   touch-action: none;
+}
+
+.screen-card-compact {
+  padding: 12px;
+}
+
+.zoom-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 1.35fr;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.zoom-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--muted);
+  border-radius: 9px;
+  padding: 6px 4px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.zoom-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #fff;
 }
 
 .screen-box img {
@@ -721,7 +755,7 @@ button, input, select, textarea {
 }
 
 .touchpad {
-  height: 184px;
+  height: 146px;
   background:
     radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px),
     radial-gradient(circle at center, rgba(56, 189, 248, 0.10), rgba(6, 10, 20, 0.88));
@@ -835,34 +869,53 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 10px;
   min-width: 0;
+}
+
+.screen-hero-bar .row {
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.screen-hero-bar .btn-sm {
+  padding: 7px 9px;
+  font-size: 0.76rem;
+}
+
+.screen-hero-bar .btn-icon {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 5px;
 }
 
 .screen-hero-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
 .screen-hero-left .card-title {
   white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 0.88rem;
 }
 
 .live-badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 0.74rem;
+  font-size: 0.7rem;
   font-weight: 600;
   color: var(--accent);
   background: rgba(6, 10, 20, 0.68);
   border: 1px solid var(--border);
-  padding: 3px 9px;
+  padding: 3px 7px;
   border-radius: 999px;
   white-space: nowrap;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 

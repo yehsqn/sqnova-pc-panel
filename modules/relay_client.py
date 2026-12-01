@@ -120,17 +120,14 @@ class RelayBridgeClient:
                 open_timeout=10,
             ) as lws:
                 local_sockets[sid] = lws
+                sid_header = sid.encode("ascii", errors="ignore")[:24].ljust(24, b"\x00")
                 async for frame in lws:
                     if isinstance(frame, str):
-                        payload = {"t": "ws_text", "id": sid, "data": frame}
+                        payload = json.dumps({"t": "ws_text", "id": sid, "data": frame})
                     else:
-                        payload = {
-                            "t": "ws_bin",
-                            "id": sid,
-                            "data_b64": base64.b64encode(frame).decode("ascii"),
-                        }
+                        payload = b"\x01" + sid_header + frame
                     async with send_lock:
-                        await agent_ws.send(json.dumps(payload))
+                        await agent_ws.send(payload)
         except Exception:
             pass
         finally:

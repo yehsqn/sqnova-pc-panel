@@ -5,12 +5,15 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import io
+import threading
 import time
 from typing import Any
 
 import mss
 from mss.exception import ScreenShotError
 from PIL import Image, ImageGrab
+
+_THREAD_LOCAL = threading.local()
 
 
 class ScreenCaptureError(RuntimeError):
@@ -140,61 +143,179 @@ def _send_inputs(inputs: list[INPUT]) -> None:
     user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
 
+def _get_mss(reset: bool = False) -> mss.mss:
+    """Return a thread-local persistent mss instance for low-latency frame capture."""
+    sct = getattr(_THREAD_LOCAL, "sct", None)
+    if reset and sct is not None:
+        try:
+            sct.close()
+        except Exception:
+            pass
+        sct = None
+    if sct is None:
+        sct = mss.MSS()
+        _THREAD_LOCAL.sct = sct
+    return sct
+
+
 def list_monitors() -> list[dict[str, Any]]:
     """Return available displays with index and dimensions."""
-    with mss.MSS() as sct:
-        monitors = []
-        for idx, mon in enumerate(sct.monitors):
-            label = "Tüm Ekranlar" if idx == 0 else f"Ekran {idx}"
-            monitors.append(
-                {
-                    "index": idx,
-                    "label": label,
-                    "width": mon["width"],
-                    "height": mon["height"],
-                    "left": mon["left"],
-                    "top": mon["top"],
-                }
-            )
-        return monitors
+    try:
+        sct = _get_mss()
+        mons = sct.monitors
+    except Exception:
+        sct = _get_mss(reset=True)
+        mons = sct.monitors
+    monitors = []
+    for idx, mon in enumerate(mons):
+        label = "Tüm Ekranlar" if idx == 0 else f"Ekran {idx}"
+        monitors.append(
+            {
+                "index": idx,
+                "label": label,
+                "width": mon["width"],
+                "height": mon["height"],
+                "left": mon["left"],
+                "top": mon["top"],
+            }
+        )
+    return monitors
 
 
-def capture_screen_jpeg(
+def get_cursor_normalized(monitor_index: int = 1) -> tuple[float, float]:
+    """Return physical mouse cursor position normalized to [0..1] on the target monitor."""
+    pt = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return 0.5, 0.5
+    try:
+        sct = _get_mss()
+        mons = sct.monitors
+    except Exception:
+        sct = _get_mss(reset=True)
+        mons = sct.monitors
+    idx = monitor_index if 0 <= monitor_index < len(mons) else 1
+    if idx >= len(mons):
+        idx = 0
+    mon = mons[idx]
+    nx = (pt.x - mon["left"]) / max(1, mon["width"] - 1)
+    ny = (pt.y - mon["top"]) / max(1, mon["height"] - 1)
+    return max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+
+
+def compute_zoom_roi(
+    width: int,
+    height: int,
+    zoom: float = 1.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+) -> tuple[int, int, int, int, dict[str, float]]:
+    """Compute pixel crop box (left, top, right, bottom) and normalized ROI dict for HD zoom."""
+    z = max(1.0, min(4.0, float(zoom)))
+    if z <= 1.02 or width <= 1 or height <= 1:
+        return 0, 0, width, height, {
+            "left": 0.0,
+            "top": 0.0,
+            "w": 1.0,
+            "h": 1.0,
+            "zoom": 1.0,
+            "cx": 0.5,
+            "cy": 0.5,
+        }
+
+    crop_w = max(64, int(round(width / z)))
+    crop_h = max(64, int(round(height / z)))
+    center_x = max(0.0, min(1.0, float(cx))) * width
+    center_y = max(0.0, min(1.0, float(cy))) * height
+
+    left = int(round(center_x - crop_w / 2.0))
+    top = int(round(center_y - crop_h / 2.0))
+    left = max(0, min(width - crop_w, left))
+    top = max(0, min(height - crop_h, top))
+    right = left + crop_w
+    bottom = top + crop_h
+
+    roi = {
+        "left": round(left / width, 4),
+        "top": round(top / height, 4),
+        "w": round(crop_w / width, 4),
+        "h": round(crop_h / height, 4),
+        "zoom": round(z, 2),
+        "cx": round((left + crop_w / 2.0) / width, 4),
+        "cy": round((top + crop_h / 2.0) / height, 4),
+    }
+    return left, top, right, bottom, roi
+
+
+def capture_screen_frame(
     monitor_index: int = 1,
     quality: int = 60,
     max_width: int = 1280,
-) -> bytes:
-    """Capture the requested monitor and encode as a compact JPEG."""
+    zoom: float = 1.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+    follow_cursor: bool = False,
+) -> tuple[bytes, dict[str, float]]:
+    """Capture monitor, apply native HD ROI crop if zoomed, resize, and encode compact JPEG."""
     img: Image.Image | None = None
-    with mss.MSS() as sct:
-        idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
-        if idx >= len(sct.monitors):
-            idx = 0
-        mon = sct.monitors[idx]
+    sct = _get_mss()
+    idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+    if idx >= len(sct.monitors):
+        idx = 0
+    mon = sct.monitors[idx]
+    try:
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except ScreenShotError:
+        _get_mss(reset=True)
         try:
-            raw = sct.grab(mon)
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        except ScreenShotError:
-            try:
-                bbox = (
-                    mon["left"],
-                    mon["top"],
-                    mon["left"] + mon["width"],
-                    mon["top"] + mon["height"],
-                )
-                img = ImageGrab.grab(bbox=bbox, all_screens=True)
-            except Exception as exc:
-                raise ScreenCaptureError(
-                    "Ekran görüntüsü alınamıyor (bilgisayar kilitli veya masaüstü oturumu kapalı olabilir)."
-                ) from exc
+            bbox = (
+                mon["left"],
+                mon["top"],
+                mon["left"] + mon["width"],
+                mon["top"] + mon["height"],
+            )
+            img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        except Exception as exc:
+            raise ScreenCaptureError(
+                "Ekran görüntüsü alınamıyor (bilgisayar kilitli veya masaüstü oturumu kapalı olabilir)."
+            ) from exc
+
+    if follow_cursor and zoom > 1.02:
+        cx, cy = get_cursor_normalized(idx)
+
+    left, top, right, bottom, roi = compute_zoom_roi(img.width, img.height, zoom=zoom, cx=cx, cy=cy)
+    if roi["zoom"] > 1.02:
+        img = img.crop((left, top, right, bottom))
 
     if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
         img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
 
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False)
-    return buf.getvalue()
+    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling="4:2:0")
+    return buf.getvalue(), roi
+
+
+def capture_screen_jpeg(
+    monitor_index: int = 1,
+    quality: int = 60,
+    max_width: int = 1280,
+    zoom: float = 1.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+    follow_cursor: bool = False,
+) -> bytes:
+    """Capture the requested monitor (optional HD ROI zoom) and encode as a compact JPEG."""
+    data, _ = capture_screen_frame(
+        monitor_index=monitor_index,
+        quality=quality,
+        max_width=max_width,
+        zoom=zoom,
+        cx=cx,
+        cy=cy,
+        follow_cursor=follow_cursor,
+    )
+    return data
 
 
 def move_mouse_relative(dx: int, dy: int) -> None:
@@ -211,11 +332,16 @@ def move_mouse_normalized(nx: float, ny: float, monitor_index: int = 1) -> None:
     nx = max(0.0, min(1.0, float(nx)))
     ny = max(0.0, min(1.0, float(ny)))
 
-    with mss.MSS() as sct:
-        idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
-        if idx >= len(sct.monitors):
-            idx = 0
-        mon = sct.monitors[idx]
+    try:
+        sct = _get_mss()
+        mons = sct.monitors
+    except Exception:
+        sct = _get_mss(reset=True)
+        mons = sct.monitors
+    idx = monitor_index if 0 <= monitor_index < len(mons) else 1
+    if idx >= len(mons):
+        idx = 0
+    mon = mons[idx]
 
     vx = mon["left"] + nx * max(1, mon["width"] - 1)
     vy = mon["top"] + ny * max(1, mon["height"] - 1)

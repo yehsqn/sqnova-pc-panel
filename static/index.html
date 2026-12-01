@@ -8,17 +8,17 @@
   <meta name="apple-mobile-web-app-title" content="sqnova PC" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>sqnova PC Kontrol</title>
-  <link rel="manifest" href="/manifest.json?v=sqnova9" />
-  <link rel="icon" href="/static/icon-192.png?v=sqnova9" type="image/png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova9" />
-  <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova9" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova9" />
+  <link rel="manifest" href="/manifest.json?v=sqnova10" />
+  <link rel="icon" href="/static/icon-192.png?v=sqnova10" type="image/png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova10" />
+  <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova10" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova10" />
 </head>
 <body>
   <!-- PIN Login -->
   <section id="auth-view" class="auth-screen">
     <div class="auth-card">
-      <img src="/static/logo.png?v=sqnova9" alt="sqnova Software" class="auth-logo" />
+      <img src="/static/logo.png?v=sqnova10" alt="sqnova Software" class="auth-logo" />
       <h1>PC Kontrol Paneli</h1>
       <p>Devam etmek için bilgisayar terminalindeki PIN kodunu girin.</p>
       <input id="pin-input" class="pin-input" type="password" inputmode="numeric" maxlength="16" placeholder="••••••" autocomplete="current-password" />
@@ -32,7 +32,7 @@
   <div id="app-view" class="app-shell hidden">
     <header class="topbar">
       <div class="topbar-title">
-        <img src="/static/icon-192.png?v=sqnova9" alt="sqnova" class="topbar-logo" />
+        <img src="/static/icon-192.png?v=sqnova10" alt="sqnova" class="topbar-logo" />
         <span id="pc-name">Bilgisayar</span>
       </div>
       <div class="topbar-actions">
@@ -250,11 +250,11 @@
 
       <!-- Tab 2: Screen & Input -->
       <section id="tab-screen" class="tab-panel active">
-        <div class="card">
+        <div class="card screen-card-compact">
           <div class="screen-hero-bar">
             <div class="screen-hero-left">
               <h2 class="card-title">Canlı Ekran</h2>
-              <span id="live-fps-badge" class="live-badge">10 FPS</span>
+              <span id="live-fps-badge" class="live-badge">15 FPS</span>
             </div>
             <div class="row">
               <button id="stream-toggle" class="btn btn-danger btn-sm">⏸️ Durdur</button>
@@ -267,10 +267,11 @@
             <div class="row">
               <select id="monitor-select" class="select select-sm"></select>
               <select id="fps-select" class="select select-sm select-auto">
-                <option value="3">3 FPS</option>
                 <option value="5">5 FPS</option>
-                <option value="10" selected>10 FPS</option>
-                <option value="15">15 FPS</option>
+                <option value="10">10 FPS</option>
+                <option value="15" selected>15 FPS</option>
+                <option value="20">20 FPS</option>
+                <option value="25">25 FPS</option>
               </select>
             </div>
             <div class="row">
@@ -290,6 +291,9 @@
               <button id="fs-mode-left" class="fs-btn active">Sol Tık</button>
               <button id="fs-mode-double" class="fs-btn">Çift</button>
               <button id="fs-mode-right" class="fs-btn">Sağ Tık</button>
+              <button id="fs-zoom-out" class="fs-btn" type="button">🔍-</button>
+              <button id="fs-zoom-in" class="fs-btn" type="button">🔍+</button>
+              <button id="fs-follow-btn" class="fs-btn active" type="button">🎯</button>
               <button id="fs-kbd-toggle" class="fs-btn">⌨️ Klavye</button>
               <button id="fs-exit-btn" class="fs-btn fs-btn-danger">✕ Çık</button>
             </div>
@@ -309,12 +313,19 @@
               Canlı ekran bağlantısı kuruluyor...
             </div>
           </div>
-          <p class="muted" style="margin: 8px 0 0; font-size: 0.76rem; text-align: center;">
-            Dokun: tıkla • Basılı tut: sağ tık • 2 parmak: kaydır
+          <div class="zoom-bar" role="group" aria-label="Yakınlaştırma">
+            <button class="zoom-btn active" data-zoom="1" type="button">1x</button>
+            <button class="zoom-btn" data-zoom="1.8" type="button">1.8x</button>
+            <button class="zoom-btn" data-zoom="2.5" type="button">2.5x</button>
+            <button class="zoom-btn" data-zoom="3.5" type="button">3.5x</button>
+            <button id="follow-cursor-btn" class="zoom-btn active" type="button" title="İmleci otomatik takip et">🎯 Takip</button>
+          </div>
+          <p class="muted" style="margin: 6px 0 0; font-size: 0.72rem; text-align: center;">
+            Dokun: tıkla • Basılı tut: sağ tık • Çimdik: yakınlaştır • Yakınken sürükle: gez
           </p>
         </div>
 
-        <div class="card">
+        <div class="card screen-card-compact">
           <div class="segmented" role="tablist">
             <button class="seg-btn active" data-live-panel="live-panel-pad" type="button">🖱️ Fare</button>
             <button class="seg-btn" data-live-panel="live-panel-kbd" type="button">⌨️ Klavye</button>
@@ -761,11 +772,11 @@
         <button id="voice-send-btn" class="btn btn-primary btn-sm" type="button">Çalıştır</button>
       </div>
       <div class="voice-chips">
+        <button class="voice-chip" data-voice-sample="Claude uygulamasını aç izin ver" type="button">Claude aç izin ver</button>
+        <button class="voice-chip" data-voice-sample="Antigravity i aç izin ver" type="button">Antigravity aç izin ver</button>
+        <button class="voice-chip" data-voice-sample="İzin ver" type="button">İzin ver</button>
         <button class="voice-chip" data-voice-sample="Sesi %40 yap" type="button">Sesi %40 yap</button>
         <button class="voice-chip" data-voice-sample="YouTube'da lofi aç" type="button">YouTube'da lofi aç</button>
-        <button class="voice-chip" data-voice-sample="Oynat" type="button">Oynat / Durdur</button>
-        <button class="voice-chip" data-voice-sample="Ekranı kilitle" type="button">Ekranı kilitle</button>
-        <button class="voice-chip" data-voice-sample="Masaüstünü göster" type="button">Masaüstü</button>
       </div>
     </div>
   </div>
@@ -893,7 +904,7 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova9"></script>
-  <script src="/static/deck.js?v=sqnova9"></script>
+  <script src="/static/app.js?v=sqnova10"></script>
+  <script src="/static/deck.js?v=sqnova10"></script>
 </body>
 </html>

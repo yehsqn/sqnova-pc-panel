@@ -87,6 +87,7 @@ from modules.files_clipboard import (
 )
 from modules.screen_input import (
     ScreenCaptureError,
+    capture_screen_frame,
     capture_screen_jpeg,
     click_mouse,
     list_monitors,
@@ -706,9 +707,22 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         return {"monitors": await asyncio.to_thread(list_monitors)}
 
     @app.get("/api/screen.jpg", dependencies=[Depends(require_user)])
-    async def api_screen_snapshot(monitor: int = 1, quality: int = 60, width: int = 1280) -> Response:
+    async def api_screen_snapshot(
+        monitor: int = 1,
+        quality: int = 60,
+        width: int = 1280,
+        zoom: float = 1.0,
+        cx: float = 0.5,
+        cy: float = 0.5,
+        follow_cursor: bool = False,
+    ) -> Response:
         try:
-            data = await asyncio.to_thread(capture_screen_jpeg, monitor, quality, width)
+            if zoom > 1.02:
+                data = await asyncio.to_thread(
+                    capture_screen_jpeg, monitor, quality, width, zoom, cx, cy, follow_cursor
+                )
+            else:
+                data = await asyncio.to_thread(capture_screen_jpeg, monitor, quality, width)
             return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
         except ScreenCaptureError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1389,54 +1403,102 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             return
 
         await websocket.accept()
-        settings = {"active": False, "monitor": 1, "fps": 5, "quality": 55, "width": 1100, "use_ack": False}
-        ack_event = asyncio.Event()
-        ack_event.set()
+        settings = {
+            "active": False,
+            "monitor": 1,
+            "fps": 15,
+            "quality": 55,
+            "width": 1100,
+            "use_ack": False,
+            "zoom": 1.0,
+            "cx": 0.5,
+            "cy": 0.5,
+            "follow_cursor": False,
+        }
+        max_in_flight = 3
+        in_flight = 0
+        window_open = asyncio.Event()
+        window_open.set()
+        last_roi: dict[str, float] = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0}
 
         async def receiver() -> None:
+            nonlocal in_flight
             while True:
                 raw = await websocket.receive_text()
                 msg = json.loads(raw)
                 if msg.get("type") == "ack":
-                    ack_event.set()
+                    in_flight = max(0, in_flight - 1)
+                    if in_flight < max_in_flight:
+                        window_open.set()
                     continue
                 if "use_ack" in msg:
                     settings["use_ack"] = bool(msg["use_ack"])
                 if "active" in msg:
                     settings["active"] = bool(msg["active"])
                     if settings["active"]:
-                        ack_event.set()
+                        in_flight = 0
+                        window_open.set()
                 if "monitor" in msg:
                     settings["monitor"] = int(msg["monitor"])
                 if "fps" in msg:
-                    settings["fps"] = max(1, min(15, int(msg["fps"])))
+                    settings["fps"] = max(1, min(25, int(msg["fps"])))
                 if "quality" in msg:
                     settings["quality"] = max(25, min(90, int(msg["quality"])))
                 if "width" in msg:
                     settings["width"] = max(480, min(1920, int(msg["width"])))
+                if "zoom" in msg:
+                    settings["zoom"] = max(1.0, min(4.0, float(msg["zoom"])))
+                if "cx" in msg:
+                    settings["cx"] = max(0.0, min(1.0, float(msg["cx"])))
+                if "cy" in msg:
+                    settings["cy"] = max(0.0, min(1.0, float(msg["cy"])))
+                if "follow_cursor" in msg:
+                    settings["follow_cursor"] = bool(msg["follow_cursor"])
 
         recv_task = asyncio.create_task(receiver())
         try:
             while True:
                 if settings["active"]:
+                    if settings["use_ack"] and in_flight >= max_in_flight:
+                        window_open.clear()
+                        try:
+                            await asyncio.wait_for(window_open.wait(), timeout=1.2)
+                        except asyncio.TimeoutError:
+                            in_flight = 0
+                            window_open.set()
                     t0 = asyncio.get_running_loop().time()
                     try:
-                        frame = await asyncio.to_thread(
-                            capture_screen_jpeg,
-                            settings["monitor"],
-                            settings["quality"],
-                            settings["width"],
-                        )
+                        if settings["zoom"] > 1.02:
+                            frame, roi = await asyncio.to_thread(
+                                capture_screen_frame,
+                                settings["monitor"],
+                                settings["quality"],
+                                settings["width"],
+                                settings["zoom"],
+                                settings["cx"],
+                                settings["cy"],
+                                settings["follow_cursor"],
+                            )
+                        else:
+                            frame = await asyncio.to_thread(
+                                capture_screen_jpeg,
+                                settings["monitor"],
+                                settings["quality"],
+                                settings["width"],
+                            )
+                            roi = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0, "cx": 0.5, "cy": 0.5}
+
+                        if any(abs(roi.get(k, 0.0) - last_roi.get(k, 0.0)) > 0.004 for k in ("left", "top", "w", "h", "zoom")):
+                            last_roi = dict(roi)
+                            await websocket.send_json({"type": "roi", **roi})
+
                         if settings["use_ack"]:
-                            ack_event.clear()
+                            in_flight += 1
+                            if in_flight >= max_in_flight:
+                                window_open.clear()
                         await websocket.send_bytes(frame)
-                        if settings["use_ack"]:
-                            try:
-                                await asyncio.wait_for(ack_event.wait(), timeout=2.0)
-                            except asyncio.TimeoutError:
-                                pass
                         remaining = (1.0 / settings["fps"]) - (asyncio.get_running_loop().time() - t0)
-                        if remaining > 0.005:
+                        if remaining > 0.004:
                             await asyncio.sleep(remaining)
                     except ScreenCaptureError as exc:
                         await websocket.send_json({"type": "status", "error": str(exc)})

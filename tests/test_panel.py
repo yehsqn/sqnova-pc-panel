@@ -1265,3 +1265,114 @@ def test_voice_commands_phonebox_extensions(test_env, monkeypatch: pytest.Monkey
     assert ("mic", True) in calls
     assert ("plan", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") in calls
 
+
+def test_voice_compound_app_open_and_permission_approval(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    from modules import apps_commands, voice_commands, windows_mgr
+
+    monkeypatch.setattr(voice_commands.time, "sleep", lambda _s: None)
+
+    opened_apps: list[str] = []
+    dialog_intents: list[str] = []
+
+    def fake_open_or_focus(q: str, _cfg):
+        cleaned = apps_commands._clean_app_query(q)
+        opened_apps.append(cleaned)
+        return {"launched": cleaned.title(), "mode": "startapp"}
+
+    monkeypatch.setattr(apps_commands, "open_or_focus_app", fake_open_or_focus)
+    monkeypatch.setattr(windows_mgr, "click_dialog_action", lambda intent="allow": dialog_intents.append(intent) or {"ok": True, "label": "Allow"})
+
+    res1 = client.post("/api/voice/command", json={"text": "claude uygulamasını aç izin ver"})
+    assert res1.status_code == 200
+    assert res1.json()["ok"] is True
+    assert res1.json()["steps"] == ["launch_app", "dialog_allow"]
+
+    res2 = client.post("/api/voice/command", json={"text": "antigravity i aç izin ver"})
+    assert res2.status_code == 200
+    assert res2.json()["ok"] is True
+    assert res2.json()["steps"] == ["launch_app", "dialog_allow"]
+
+    res3 = client.post("/api/voice/command", json={"text": "reddet"})
+    assert res3.status_code == 200 and res3.json()["action"] == "dialog_deny"
+
+    assert opened_apps == ["claude", "antigravity"]
+    assert dialog_intents == ["allow", "allow", "deny"]
+
+
+def test_screen_roi_zoom_and_ws_pipelining(test_env, monkeypatch: pytest.MonkeyPatch):
+    _, client, cfg = test_env
+    login = client.post("/api/auth/login", json={"pin": cfg.pin})
+    token = login.json()["token"]
+
+    import app as app_module
+    from modules.screen_input import compute_zoom_roi
+
+    l, t, r, b, roi = compute_zoom_roi(1920, 1080, zoom=2.0, cx=0.99, cy=0.01)
+    assert (r - l, b - t) == (960, 540)
+    assert l == 960 and t == 0
+    assert roi["left"] == 0.5 and roi["top"] == 0.0 and roi["w"] == 0.5
+
+    def fake_frame(*_args, **_kwargs):
+        return b"\xff\xd8\xff\xe0zoomjpeg", {"left": 0.25, "top": 0.25, "w": 0.5, "h": 0.5, "zoom": 2.0, "cx": 0.5, "cy": 0.5}
+
+    monkeypatch.setattr(app_module, "capture_screen_frame", fake_frame)
+
+    with client.websocket_connect(f"/ws/screen?token={token}") as ws:
+        ws.send_json({"active": True, "fps": 20, "quality": 55, "width": 900, "use_ack": True, "zoom": 2.0, "cx": 0.5, "cy": 0.5})
+        roi_msg = ws.receive_json()
+        assert roi_msg["type"] == "roi"
+        assert roi_msg["zoom"] == 2.0
+        frame1 = ws.receive_bytes()
+        assert frame1.startswith(b"\xff\xd8")
+        # Sliding-window pipeline allows more than 1 frame without stalling before ACK
+        frame2 = ws.receive_bytes()
+        assert frame2.startswith(b"\xff\xd8")
+        ws.send_json({"type": "ack"})
+
+
+def test_relay_binary_ws_frame_forwarding():
+    import asyncio
+    import json
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+    import websockets
+
+    from relay.server import create_relay_app
+
+    relay_app = create_relay_app("binsec")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(uvicorn.Config(relay_app, host="127.0.0.1", port=port, log_level="warning"))
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    try:
+        deadline = time.time() + 5.0
+        while not server.started and time.time() < deadline:
+            time.sleep(0.05)
+        assert server.started
+
+        async def _exercise():
+            ws_base = f"ws://127.0.0.1:{port}"
+            async with websockets.connect(f"{ws_base}/relay/agent?secret=binsec") as agent_ws:
+                async with websockets.connect(f"{ws_base}/ws/screen?token=abc") as client_ws:
+                    open_msg = json.loads(await asyncio.wait_for(agent_ws.recv(), timeout=5.0))
+                    assert open_msg["t"] == "ws_open"
+                    sid_hdr = open_msg["id"].encode("ascii")[:24].ljust(24, b"\x00")
+                    await agent_ws.send(b"\x01" + sid_hdr + b"\xff\xd8\xff\xe0fastframe")
+                    got = await asyncio.wait_for(client_ws.recv(), timeout=5.0)
+                    assert got == b"\xff\xd8\xff\xe0fastframe"
+
+        asyncio.run(_exercise())
+    finally:
+        server.should_exit = True
+        srv_thread.join(timeout=3.0)
+
