@@ -349,11 +349,48 @@ def capture_screen_jpeg(
     return data
 
 
+class _CursorPoint(ctypes.Structure):
+    """Win32 POINT structure for instant non-accelerated cursor updates."""
+
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+_MOUSE_BTN_MAP = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
 def move_mouse_relative(dx: int, dy: int) -> None:
-    """Move cursor relative to current position (ideal for phone touchpad)."""
+    """Move cursor 1:1 relative to current position without Windows pointer-precision dampening."""
+    idx = int(dx)
+    idy = int(dy)
+    if idx == 0 and idy == 0:
+        return
+
+    user32_mod = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32_mod is not None:
+        try:
+            pt = _CursorPoint()
+            if user32_mod.GetCursorPos(ctypes.byref(pt)):
+                nx = int(pt.x) + idx
+                ny = int(pt.y) + idy
+                vx = int(user32_mod.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+                vy = int(user32_mod.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+                vw = int(user32_mod.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+                vh = int(user32_mod.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
+                if vw > 0 and vh > 0:
+                    nx = max(vx, min(vx + vw - 1, nx))
+                    ny = max(vy, min(vy + vh - 1, ny))
+                if user32_mod.SetCursorPos(nx, ny):
+                    return
+        except Exception:
+            pass
+
     inp = INPUT(
         type=INPUT_MOUSE,
-        _union=_INPUT_UNION(mi=MOUSEINPUT(dx=int(dx), dy=int(dy), mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)),
+        _union=_INPUT_UNION(mi=MOUSEINPUT(dx=idx, dy=idy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)),
     )
     _send_inputs([inp])
 
@@ -401,14 +438,16 @@ def move_mouse_normalized(nx: float, ny: float, monitor_index: int = 1) -> None:
     _send_inputs([inp])
 
 
+def mouse_button(button: str = "left", down: bool = True) -> None:
+    """Press or release a mouse button (enables smooth drag-and-drop and hold-to-drag)."""
+    down_flag, up_flag = _MOUSE_BTN_MAP.get(button, _MOUSE_BTN_MAP["left"])
+    flag = down_flag if down else up_flag
+    _send_inputs([INPUT(type=INPUT_MOUSE, _union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+
+
 def click_mouse(button: str = "left", double: bool = False) -> None:
     """Perform a left, right, or middle mouse click."""
-    btn_map = {
-        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    }
-    down_flag, up_flag = btn_map.get(button, btn_map["left"])
+    down_flag, up_flag = _MOUSE_BTN_MAP.get(button, _MOUSE_BTN_MAP["left"])
     clicks = 2 if double else 1
     for i in range(clicks):
         _send_inputs(
