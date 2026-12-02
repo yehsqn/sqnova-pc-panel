@@ -23,7 +23,7 @@
     remoteState: null,
     touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.5, Math.min(8.0, savedSens)) : 4.5,
     dragLocked: false,
-    screenTouchMode: "left",
+    screenTouchMode: "pad",
     historyCpu: [],
     historyRam: [],
     historyGpu: [],
@@ -610,8 +610,8 @@
   }
 
   if (isRemoteOrigin()) {
-    if ($("quality-select")) $("quality-select").value = "ultra";
-    if ($("fps-select")) $("fps-select").value = "20";
+    if ($("quality-select")) $("quality-select").value = "balanced";
+    if ($("fps-select")) $("fps-select").value = "30";
   }
 
   let screenWatchdogTimer = null;
@@ -784,6 +784,11 @@
               h: Number(msg.h || 1),
               zoom: Number(msg.zoom || 1),
             };
+            placeRemoteCursor();
+            return;
+          }
+          if (msg.type === "cursor") {
+            syncCursorFromServer(msg);
             return;
           }
           if (msg.error) {
@@ -836,6 +841,8 @@
           cx: state.zoomCx,
           cy: state.zoomCy,
           follow_cursor: state.followCursor,
+          draw_cursor: false,
+          cursor_sync: true,
         })
       );
     }
@@ -1023,9 +1030,10 @@
   $("fs-toolbar").addEventListener("click", (e) => e.stopPropagation());
 
   function syncTapModeButtons(mode) {
-    const valid = ["left", "double", "right", "cursor", "drag"].includes(mode) ? mode : "left";
+    const valid = ["pad", "left", "double", "right", "cursor", "drag"].includes(mode) ? mode : "pad";
     state.screenTouchMode = valid;
     if ($("tap-mode-select")) $("tap-mode-select").value = valid;
+    if ($("fs-mode-pad")) $("fs-mode-pad").classList.toggle("active", valid === "pad");
     if ($("fs-mode-left")) $("fs-mode-left").classList.toggle("active", valid === "left");
     if ($("fs-mode-double")) $("fs-mode-double").classList.toggle("active", valid === "double");
     if ($("fs-mode-right")) $("fs-mode-right").classList.toggle("active", valid === "right");
@@ -1040,6 +1048,7 @@
   document.querySelectorAll("[data-screen-mode]").forEach((btn) => {
     btn.addEventListener("click", () => syncTapModeButtons(btn.dataset.screenMode));
   });
+  $("fs-mode-pad")?.addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("pad"); setFsToolbarOpen(true); });
   $("fs-mode-left").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("left"); setFsToolbarOpen(true); });
   $("fs-mode-double").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("double"); setFsToolbarOpen(true); });
   $("fs-mode-right").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("right"); setFsToolbarOpen(true); });
@@ -1271,6 +1280,60 @@
     };
   }
 
+  // ---- Instant client-side remote cursor (independent from video FPS) ----
+  const remoteCursor = { nx: 0.5, ny: 0.5, mw: 1920, mh: 1080, lastLocalAt: 0, touching: 0 };
+  const remoteCursorEl = $("remote-cursor");
+
+  function placeRemoteCursor() {
+    const el = remoteCursorEl;
+    if (!el) return;
+    const surface = activeScreenSurface();
+    if (!surface || surface.classList.contains("hidden") || httpFallbackActive) {
+      el.classList.add("hidden");
+      return;
+    }
+    const rect = surface.getBoundingClientRect();
+    const box = $("screen-box").getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const roi = state.screenRoi || { left: 0, top: 0, w: 1, h: 1 };
+    const rx = (remoteCursor.nx - roi.left) / Math.max(0.001, roi.w);
+    const ry = (remoteCursor.ny - roi.top) / Math.max(0.001, roi.h);
+    if (rx < -0.02 || rx > 1.02 || ry < -0.02 || ry > 1.02) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.classList.remove("hidden");
+    const px = rect.left - box.left + rx * rect.width;
+    const py = rect.top - box.top + ry * rect.height;
+    el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
+  }
+
+  function moveRemoteCursorBy(dxPx, dyPx) {
+    remoteCursor.nx = Math.max(0, Math.min(1, remoteCursor.nx + dxPx / Math.max(1, remoteCursor.mw)));
+    remoteCursor.ny = Math.max(0, Math.min(1, remoteCursor.ny + dyPx / Math.max(1, remoteCursor.mh)));
+    remoteCursor.lastLocalAt = performance.now();
+    placeRemoteCursor();
+  }
+
+  function setRemoteCursorNorm(nx, ny) {
+    remoteCursor.nx = Math.max(0, Math.min(1, nx));
+    remoteCursor.ny = Math.max(0, Math.min(1, ny));
+    remoteCursor.lastLocalAt = performance.now();
+    placeRemoteCursor();
+  }
+
+  function syncCursorFromServer(msg) {
+    if (msg.mw) remoteCursor.mw = Number(msg.mw) || remoteCursor.mw;
+    if (msg.mh) remoteCursor.mh = Number(msg.mh) || remoteCursor.mh;
+    // Do not fight the finger: accept server truth only after local input settled.
+    if (performance.now() - remoteCursor.lastLocalAt < 350) return;
+    remoteCursor.nx = Math.max(0, Math.min(1, Number(msg.nx)));
+    remoteCursor.ny = Math.max(0, Math.min(1, Number(msg.ny)));
+    placeRemoteCursor();
+  }
+
+  window.addEventListener("resize", placeRemoteCursor);
+
   function triggerScreenTap(clientX, clientY, overrideButton = null, overrideDouble = null) {
     if (state.remoteLocked) {
       toast("Kontrol devre dışı (İzleme Modu)", true);
@@ -1279,6 +1342,7 @@
     const surface = activeScreenSurface();
     const pos = clientToScreenNorm(surface, clientX, clientY);
     if (!pos) return;
+    setRemoteCursorNorm(pos.nx, pos.ny);
     const mode = state.screenTouchMode || $("tap-mode-select").value;
     const button = overrideButton || (mode === "right" ? "right" : "left");
     const double = overrideDouble !== null ? overrideDouble : mode === "double";
@@ -1303,6 +1367,7 @@
   function queueScreenMoveAbs(surface, clientX, clientY) {
     const pos = clientToScreenNorm(surface, clientX, clientY);
     if (!pos || state.remoteLocked) return;
+    setRemoteCursorNorm(pos.nx, pos.ny);
     screenMovePending = {
       type: "move_abs",
       nx: pos.nx,
@@ -1352,6 +1417,17 @@
           }
         } else if (mode === "cursor" && !state.remoteLocked) {
           queueScreenMoveAbs(surface, t.clientX, t.clientY);
+        } else if (mode === "pad") {
+          screenTouchStart.padT = performance.now();
+          screenTouchStart.lastT = screenTouchStart.padT;
+          screenTouchStart.hold = screenTouchStart.padT - lastPadTapAt < 260;
+          screenLongPressTimer = setTimeout(() => {
+            if (screenTouchStart && !screenTouchStart.moved && !state.remoteLocked) {
+              screenLongPressed = true;
+              sendControl({ type: "mouse_click", button: "right", double: false });
+              if (navigator.vibrate) navigator.vibrate(14);
+            }
+          }, 520);
         } else {
           screenLongPressTimer = setTimeout(() => {
             if (screenTouchStart && !screenTouchStart.moved) {
@@ -1391,6 +1467,24 @@
         if (Math.hypot(totalDx, totalDy) > 8) {
           screenTouchStart.moved = true;
           clearTimeout(screenLongPressTimer);
+        }
+        if (mode === "pad") {
+          if (state.remoteLocked) return;
+          const nowp = performance.now();
+          const rawDx = t.clientX - screenTouchStart.lastX;
+          const rawDy = t.clientY - screenTouchStart.lastY;
+          const dtp = nowp - (screenTouchStart.lastT || screenTouchStart.padT || nowp);
+          screenTouchStart.lastX = t.clientX;
+          screenTouchStart.lastY = t.clientY;
+          screenTouchStart.lastT = nowp;
+          if (rawDx !== 0 || rawDy !== 0) {
+            if (screenTouchStart.hold && !screenTouchStart.dragActive && !state.dragLocked) {
+              sendControl({ type: "mouse_down", button: "left" });
+              screenTouchStart.dragActive = true;
+            }
+            applyPadDelta(rawDx, rawDy, dtp);
+          }
+          return;
         }
         if (mode === "cursor" || mode === "drag") {
           queueScreenMoveAbs(surface, t.clientX, t.clientY);
@@ -1459,8 +1553,30 @@
         showTapRipple(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
       } else if (screenTwoFingerTap && e.touches.length === 0) {
         const t = e.changedTouches[0];
-        triggerScreenTap(t.clientX, t.clientY, "right", false);
+        if ((state.screenTouchMode || "pad") === "pad") {
+          sendControl({ type: "mouse_click", button: "right", double: false });
+        } else {
+          triggerScreenTap(t.clientX, t.clientY, "right", false);
+        }
         screenTwoFingerTap = false;
+      } else if (
+        screenTouchStart &&
+        screenTouchStart.mode === "pad" &&
+        !screenTouchStart.moved &&
+        !screenLongPressed &&
+        e.changedTouches.length === 1
+      ) {
+        const t = e.changedTouches[0];
+        if (!state.remoteLocked) {
+          if (state.dragLocked) {
+            setDragLocked(false);
+          } else {
+            sendControl({ type: "mouse_click", button: "left", double: false });
+          }
+          lastPadTapAt = performance.now();
+          if (navigator.vibrate) navigator.vibrate(6);
+        }
+        showTapRipple(t.clientX, t.clientY);
       } else if (screenTouchStart && !screenTouchStart.moved && !screenLongPressed && e.changedTouches.length === 1) {
         const t = e.changedTouches[0];
         triggerScreenTap(t.clientX, t.clientY, screenTouchStart.mode === "cursor" ? "left" : null);
@@ -1555,20 +1671,25 @@
     const next = Boolean(locked);
     if (next === state.dragLocked) return;
     state.dragLocked = next;
-    if (dragLockBtn) dragLockBtn.classList.toggle("active", next);
+    document.querySelectorAll(".js-drag-lock").forEach((b) => b.classList.toggle("active", next));
+    if (remoteCursorEl) remoteCursorEl.classList.toggle("dragging", next);
     if (pad) pad.classList.toggle("drag-locked", next);
     sendControl({ type: next ? "mouse_down" : "mouse_up", button: "left" });
   }
 
-  if (dragLockBtn) {
-    dragLockBtn.addEventListener("click", () => {
+  document.querySelectorAll(".js-drag-lock").forEach((b) => {
+    b.addEventListener("click", () => {
       if (state.remoteLocked) {
         toast("Kontrol devre dışı (İzleme Modu)", true);
         return;
       }
       setDragLocked(!state.dragLocked);
     });
-  }
+  });
+  $("hud-kbd")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("fs-kbd-toggle").click();
+  });
 
   // HTML5 <canvas> visual trail & tap ripple feedback
   const fxTrail = [];
@@ -1713,6 +1834,7 @@
     const gain = state.touchSensitivity * curve;
     remX += rawDx * gain * 1.12;
     remY += rawDy * gain;
+    moveRemoteCursorBy(rawDx * gain * 1.12, rawDy * gain);
     schedulePadFlush();
   }
 

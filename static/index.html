@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png?v=sqnova12" />
   <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-512.png?v=sqnova12" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png?v=sqnova12" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova12" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova13" />
 </head>
 <body>
   <!-- Auth Gate -->
@@ -137,6 +137,7 @@
               </div>
               <div class="row">
                 <select id="tap-mode-select" class="select select-sm">
+                  <option value="pad" selected>Ekran = Dokunmatik Pad (önerilen)</option>
                   <option value="left">Ekrana Dokun: Sol Tık</option>
                   <option value="double">Ekrana Dokun: Çift Tık</option>
                   <option value="right">Ekrana Dokun: Sağ Tık</option>
@@ -154,9 +155,27 @@
               <div id="screen-placeholder" class="muted">Canlı masaüstü akışı hazırlanıyor...</div>
               <span id="screen-roi-tag" class="roi-badge hidden">1x</span>
 
+              <!-- Anında yerel imleç: video FPS'ten bağımsız, parmakla aynı anda hareket eder -->
+              <div id="remote-cursor" class="remote-cursor hidden" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="30" height="30" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M3 2 L3 19 L7.6 14.9 L10.9 22 L14 20.6 L10.8 13.6 L17 13.6 Z" fill="#fff" stroke="#0b1020" stroke-width="1.6" stroke-linejoin="round"/>
+                </svg>
+              </div>
+
+              <!-- Ekran üstü yüzen aksiyon rayı: sekme değiştirmeden tık / sürükle / kaydır / yaz -->
+              <div class="hud-rail" role="toolbar" aria-label="Hızlı Kontrol">
+                <button class="hud-btn" data-click="left" type="button" title="Sol Tık"><span>🖱️</span><small>Sol</small></button>
+                <button class="hud-btn" data-click="right" type="button" title="Sağ Tık"><span>📋</span><small>Sağ</small></button>
+                <button class="hud-btn js-drag-lock" type="button" title="Basılı Tut / Sürükle"><span>✋</span><small>Tut</small></button>
+                <button class="hud-btn" data-scroll="420" type="button" title="Yukarı Kaydır"><span>⬆️</span><small>Yukarı</small></button>
+                <button class="hud-btn" data-scroll="-420" type="button" title="Aşağı Kaydır"><span>⬇️</span><small>Aşağı</small></button>
+                <button id="hud-kbd" class="hud-btn" type="button" title="Klavye"><span>⌨️</span><small>Yaz</small></button>
+              </div>
+
               <button id="fs-fab" class="fs-fab hidden" type="button" title="Kontrol Menüsü">🎛️</button>
               <div id="fs-toolbar" class="fs-toolbar hidden">
-                <button id="fs-mode-left" class="fs-btn active" type="button">👆 Tık</button>
+                <button id="fs-mode-pad" class="fs-btn active" type="button">🕹️ Pad</button>
+                <button id="fs-mode-left" class="fs-btn" type="button">👆 Tık</button>
                 <button id="fs-mode-double" class="fs-btn" type="button">2× Tık</button>
                 <button id="fs-mode-right" class="fs-btn" type="button">Sağ</button>
                 <button id="fs-mode-cursor" class="fs-btn" type="button">🎯 Gezdir</button>
@@ -183,10 +202,10 @@
 
             <!-- Ekran Altı Hızlı Etkileşim Modu + Yakınlaştırma -->
             <div class="screen-mode-strip" role="group" aria-label="Ekran Dokunma Modu">
-              <button class="mode-chip active" data-screen-mode="left" type="button">👆 Tıkla</button>
+              <button class="mode-chip active" data-screen-mode="pad" type="button">🕹️ Dokunmatik Pad</button>
+              <button class="mode-chip" data-screen-mode="left" type="button">👆 Tıkla</button>
               <button class="mode-chip" data-screen-mode="double" type="button">2× Çift</button>
-              <button class="mode-chip" data-screen-mode="right" type="button">🖱️ Sağ</button>
-              <button class="mode-chip" data-screen-mode="cursor" type="button">🎯 İmleç Gezdir</button>
+              <button class="mode-chip" data-screen-mode="cursor" type="button">🎯 İşaretle</button>
               <button class="mode-chip" data-screen-mode="drag" type="button">✋ Sürükle</button>
             </div>
 
@@ -219,7 +238,7 @@
                   <button class="speed-chip" data-sens="2.5" type="button">Yavaş</button>
                   <button class="speed-chip active" data-sens="4.5" type="button">Hızlı</button>
                   <button class="speed-chip" data-sens="7.0" type="button">Turbo</button>
-                  <button id="drag-lock-btn" class="speed-chip speed-chip-drag" type="button" title="Sol tuşu basılı tut / sürükle">✋ Tut</button>
+                  <button id="drag-lock-btn" class="speed-chip speed-chip-drag js-drag-lock" type="button" title="Sol tuşu basılı tut / sürükle">✋ Tut</button>
                 </div>
               </div>
 
@@ -252,7 +271,7 @@
               <div class="cockpit-instant-row">
                 <div class="instant-input-wrap">
                   <input id="live-type-instant" class="input input-compact" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="⚡ Buraya yazdığın anında PC'ye gider..." />
-                  <button id="live-instant-clear" class="btn btn-sm btn-ghost" type="button" title="Kutuyu Temizle">✕</button>
+                  <button id="live-instant-clear" class="instant-clear" type="button" title="Kutuyu Temizle">✕</button>
                 </div>
                 <button id="pad-voice-btn" class="btn btn-primary btn-sm" type="button" title="Sesli Komut">🎙️</button>
               </div>
@@ -971,7 +990,7 @@
   <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Masa Modundan Çık</button>
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova12"></script>
-  <script src="/static/deck.js?v=sqnova12"></script>
+  <script src="/static/app.js?v=sqnova13"></script>
+  <script src="/static/deck.js?v=sqnova13"></script>
 </body>
 </html>
