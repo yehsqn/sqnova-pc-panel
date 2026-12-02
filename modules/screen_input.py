@@ -317,7 +317,7 @@ def capture_screen_frame(
 
     if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
-        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
+        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR, reducing_gap=2.0)
 
     if draw_cursor:
         _draw_cursor_on_image(img, mon, left, top, crop_w, crop_h)
@@ -335,6 +335,7 @@ def capture_screen_jpeg(
     cx: float = 0.5,
     cy: float = 0.5,
     follow_cursor: bool = False,
+    draw_cursor: bool = True,
 ) -> bytes:
     """Capture the requested monitor (optional HD ROI zoom) and encode as a compact JPEG."""
     data, _ = capture_screen_frame(
@@ -345,8 +346,22 @@ def capture_screen_jpeg(
         cx=cx,
         cy=cy,
         follow_cursor=follow_cursor,
+        draw_cursor=draw_cursor,
     )
     return data
+
+
+def get_cursor_state(monitor_index: int = 1) -> tuple[float, float, int, int]:
+    """Return (nx, ny, monitor_width, monitor_height) for instant client-side cursor sync."""
+    nx, ny = get_cursor_normalized(monitor_index)
+    try:
+        mons = _get_mss().monitors
+        idx = monitor_index if 0 <= monitor_index < len(mons) else 1
+        if idx >= len(mons):
+            idx = 0
+        return nx, ny, int(mons[idx]["width"]), int(mons[idx]["height"])
+    except Exception:
+        return nx, ny, 1920, 1080
 
 
 class _CursorPoint(ctypes.Structure):
