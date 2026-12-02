@@ -1518,3 +1518,33 @@ def test_phonebox_pro_template_and_m_cursor_ws(test_env, monkeypatch: pytest.Mon
     assert img.size == (100, 100)
 
 
+def test_peripherals_scan_rgb_and_driver_binding(test_env, monkeypatch: pytest.MonkeyPatch):
+    app, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    monkeypatch.setattr(app.state.peripheral_hub._chroma, "apply_color", lambda *a, **kw: {"ok": True, "endpoints": ["mouse"]})
+    monkeypatch.setattr(app.state.peripheral_hub._openrgb, "is_available", lambda: False)
+    monkeypatch.setattr("modules.peripherals._apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    scan_res = client.get("/api/peripherals")
+    assert scan_res.status_code == 200
+    body = scan_res.json()
+    assert "devices" in body and "bridges" in body and "tuning" in body
+
+    rgb_res = client.post(
+        "/api/peripherals/rgb",
+        json={"color_hex": "#ff0066", "mode": "static", "brightness": 85, "target": "all", "sync_ui": True},
+    )
+    assert rgb_res.status_code == 200
+    assert rgb_res.json()["ok"] is True
+    assert cfg.peripherals["color_hex"] == "#ff0066"
+
+    drv_res = client.post(
+        "/api/peripherals/driver/save",
+        json={"role": "keyboard", "exe_path": r"C:\Drivers\MyKeyboard.exe"},
+    )
+    assert drv_res.status_code == 200
+    assert cfg.peripherals["keyboard_driver_path"] == r"C:\Drivers\MyKeyboard.exe"
+
+
+
