@@ -97,7 +97,7 @@
     </header>
 
     <main class="content">
-      <!-- Tab 1: Canlı Ekran & Girdi (Varsayılan Aktif) -->
+      <!-- Tab 1: Canlı Ekran & Zero-Lag HTML5 Kontrol Kokpiti -->
       <section id="tab-screen" class="tab-panel active">
         <div class="cockpit-screen-grid">
           <!-- Sol / Üst: Canlı Masaüstü Viewport -->
@@ -123,8 +123,8 @@
                   <option value="5">5 FPS</option>
                   <option value="10">10 FPS</option>
                   <option value="18">18 FPS</option>
-                  <option value="24" selected>24 FPS</option>
-                  <option value="30">30 FPS</option>
+                  <option value="24">24 FPS</option>
+                  <option value="30" selected>30 FPS</option>
                   <option value="45">45 FPS</option>
                   <option value="60">60 FPS</option>
                 </select>
@@ -140,6 +140,8 @@
                   <option value="left">Ekrana Dokun: Sol Tık</option>
                   <option value="double">Ekrana Dokun: Çift Tık</option>
                   <option value="right">Ekrana Dokun: Sağ Tık</option>
+                  <option value="cursor">Ekranda Kaydır: İmleç Gezdir</option>
+                  <option value="drag">Ekranda Kaydır: Tut &amp; Sürükle</option>
                 </select>
                 <button id="single-shot-btn" class="btn btn-sm" type="button">📸 Kare</button>
                 <button id="download-shot-btn" class="btn btn-sm" type="button">💾 İndir</button>
@@ -154,24 +156,38 @@
 
               <button id="fs-fab" class="fs-fab hidden" type="button" title="Kontrol Menüsü">🎛️</button>
               <div id="fs-toolbar" class="fs-toolbar hidden">
-                <button id="fs-mode-left" class="fs-btn active" type="button">Sol</button>
-                <button id="fs-mode-double" class="fs-btn" type="button">Çift</button>
+                <button id="fs-mode-left" class="fs-btn active" type="button">👆 Tık</button>
+                <button id="fs-mode-double" class="fs-btn" type="button">2× Tık</button>
                 <button id="fs-mode-right" class="fs-btn" type="button">Sağ</button>
-                <button id="fs-kbd-toggle" class="fs-btn" type="button">⌨️</button>
+                <button id="fs-mode-cursor" class="fs-btn" type="button">🎯 Gezdir</button>
+                <button id="fs-mode-drag" class="fs-btn" type="button">✋ Sürükle</button>
+                <button class="fs-btn" data-scroll="360" type="button" title="Yukarı Kaydır">▲</button>
+                <button class="fs-btn" data-scroll="-360" type="button" title="Aşağı Kaydır">▼</button>
+                <button id="fs-kbd-toggle" class="fs-btn" type="button">⌨️ Yaz</button>
                 <button id="fs-exit-btn" class="fs-btn fs-btn-danger" type="button">✕ Çık</button>
               </div>
               <div id="fs-kbd-bar" class="fs-kbd-bar hidden">
                 <div class="row">
-                  <input id="fs-type-input" class="input" type="text" placeholder="Tam ekranda PC'ye yaz..." />
+                  <input id="fs-type-input" class="input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Anında PC'ye yaz (veya Enter)..." />
                   <button id="fs-type-send" class="btn btn-primary btn-sm" type="button">Yaz</button>
                 </div>
                 <div class="row">
-                  <button class="btn btn-sm" data-key="enter" type="button">Enter</button>
-                  <button class="btn btn-sm" data-key="backspace" type="button">Sil</button>
+                  <button class="btn btn-sm" data-key="backspace" type="button">⌫ Sil</button>
+                  <button class="btn btn-sm" data-key="enter" type="button">↵ Enter</button>
                   <button class="btn btn-sm" data-key="esc" type="button">Esc</button>
-                  <button class="btn btn-sm" data-key="space" type="button">Boşluk</button>
+                  <button class="btn btn-sm" data-key="space" type="button">⏯ Boşluk</button>
+                  <button class="btn btn-sm" data-combo="alt+tab" type="button">Alt+Tab</button>
                 </div>
               </div>
+            </div>
+
+            <!-- Ekran Altı Hızlı Etkileşim Modu + Yakınlaştırma -->
+            <div class="screen-mode-strip" role="group" aria-label="Ekran Dokunma Modu">
+              <button class="mode-chip active" data-screen-mode="left" type="button">👆 Tıkla</button>
+              <button class="mode-chip" data-screen-mode="double" type="button">2× Çift</button>
+              <button class="mode-chip" data-screen-mode="right" type="button">🖱️ Sağ</button>
+              <button class="mode-chip" data-screen-mode="cursor" type="button">🎯 İmleç Gezdir</button>
+              <button class="mode-chip" data-screen-mode="drag" type="button">✋ Sürükle</button>
             </div>
 
             <div class="zoom-bar">
@@ -183,38 +199,78 @@
             </div>
           </div>
 
-          <!-- Sağ / Alt: Bütünleşik Girdi & Hızlı Aksiyon Paneli -->
+          <!-- Sağ / Alt: Tek Elle Kolay HTML5 Touchpad, Kaydırma & Anında Klavye -->
           <div class="card input-dock-card">
             <div class="segmented segmented-3">
-              <button class="seg-btn active" data-live-panel="live-panel-pad" type="button">👆 Touchpad</button>
-              <button class="seg-btn" data-live-panel="live-panel-kbd" type="button">⌨️ Klavye</button>
-              <button class="seg-btn" data-live-panel="live-panel-quick" type="button">⚡ Kilit & Hızlı</button>
+              <button class="seg-btn active" data-live-panel="live-panel-pad" type="button">🎯 Kokpit &amp; Pad</button>
+              <button class="seg-btn" data-live-panel="live-panel-kbd" type="button">⌨️ Klavye &amp; Tuşlar</button>
+              <button class="seg-btn" data-live-panel="live-panel-quick" type="button">⚡ Kilit &amp; Güç</button>
             </div>
 
             <div id="live-panel-pad" class="live-subpanel active">
-              <div class="pad-header-row">
-                <span class="muted small">Hassasiyet</span>
-                <div class="segmented segmented-sm">
-                  <button class="seg-btn" data-sens="1.5" type="button">Yavaş</button>
-                  <button class="seg-btn active" data-sens="2.6" type="button">Normal</button>
-                  <button class="seg-btn" data-sens="4.2" type="button">Hızlı</button>
+              <!-- Hız Ayarı + Tut/Sürükle Kilidi -->
+              <div class="pad-speed-bar">
+                <div class="pad-speed-meta">
+                  <span class="muted small">İmleç Hızı</span>
+                  <strong id="touch-sens-val" class="speed-val">4.5x</strong>
+                </div>
+                <input id="touch-sens-range" class="html5-range" type="range" min="1.5" max="8.0" step="0.25" value="4.5" aria-label="İmleç Hızı" />
+                <div class="speed-presets">
+                  <button class="speed-chip" data-sens="2.5" type="button">Yavaş</button>
+                  <button class="speed-chip active" data-sens="4.5" type="button">Hızlı</button>
+                  <button class="speed-chip" data-sens="7.0" type="button">Turbo</button>
+                  <button id="drag-lock-btn" class="speed-chip speed-chip-drag" type="button" title="Sol tuşu basılı tut / sürükle">✋ Tut</button>
                 </div>
               </div>
-              <div id="touchpad" class="touchpad">
-                <div class="pad-title">Çoklu Dokunmatik Yüzey</div>
-                <div class="muted small">1 parmak: imleç • Dokun: sol tık • 2 parmak: kaydır & sağ tık</div>
+
+              <!-- HTML5 Canvas Dokunmatik Yüzey + Özel Tek-Parmak Kaydırma Şeridi -->
+              <div class="touchpad-stage">
+                <div id="touchpad" class="touchpad">
+                  <canvas id="touchpad-fx" class="touchpad-fx" aria-hidden="true"></canvas>
+                  <div class="pad-overlay-copy">
+                    <div class="pad-title">Sıfır Gecikmeli Trackpad</div>
+                    <div class="muted small">Kaydır: İmleç • Dokun: Sol Tık • Çift Dokun &amp; Tut: Sürükle • 2 Parmak: Sağ Tık</div>
+                  </div>
+                </div>
+                <div id="scroll-rail" class="scroll-rail" role="slider" aria-label="Sayfa Kaydırma Şeridi" aria-orientation="vertical">
+                  <span class="scroll-arrow">▲</span>
+                  <div id="scroll-thumb" class="scroll-thumb"></div>
+                  <span class="scroll-label">KAYDIR</span>
+                  <span class="scroll-arrow">▼</span>
+                </div>
               </div>
+
+              <!-- Ana Fare Butonları -->
               <div class="touchpad-btns">
-                <button class="btn" data-click="left" type="button">Sol Tık</button>
-                <button class="btn" data-click="middle" type="button">Orta Tık</button>
-                <button class="btn" data-click="right" type="button">Sağ Tık</button>
-                <button id="pad-voice-btn" class="btn btn-primary" type="button">🎙️ Sesle</button>
+                <button class="btn pad-action-btn" data-click="left" type="button">Sol Tık</button>
+                <button id="pad-dblclick-btn" class="btn pad-action-btn" type="button">Çift Tık</button>
+                <button class="btn pad-action-btn" data-click="right" type="button">Sağ Tık</button>
+                <button class="btn pad-action-btn" data-click="middle" type="button">Orta Tık</button>
+              </div>
+
+              <!-- Sekme Değiştirmeden Anında Yaz & Ses/Kısayol -->
+              <div class="cockpit-instant-row">
+                <div class="instant-input-wrap">
+                  <input id="live-type-instant" class="input input-compact" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="⚡ Buraya yazdığın anında PC'ye gider..." />
+                  <button id="live-instant-clear" class="btn btn-sm btn-ghost" type="button" title="Kutuyu Temizle">✕</button>
+                </div>
+                <button id="pad-voice-btn" class="btn btn-primary btn-sm" type="button" title="Sesli Komut">🎙️</button>
+              </div>
+
+              <div class="cockpit-hotbar">
+                <button class="btn btn-sm" data-key="esc" type="button">Esc</button>
+                <button class="btn btn-sm" data-key="backspace" type="button">⌫ Sil</button>
+                <button class="btn btn-sm" data-key="enter" type="button">↵ Enter</button>
+                <button class="btn btn-sm" data-media="play_pause" type="button">⏯️</button>
+                <button class="btn btn-sm" data-media="vol_down" type="button">🔉-</button>
+                <button class="btn btn-sm" data-media="mute" type="button">🔇</button>
+                <button class="btn btn-sm" data-media="vol_up" type="button">🔊+</button>
               </div>
             </div>
 
             <div id="live-panel-kbd" class="live-subpanel">
               <div class="row">
-                <input id="type-input" class="input" type="text" placeholder="PC'ye metin gönder..." />
+                <input id="type-input" class="input" type="text" placeholder="Toplu metin yaz ve Gönder'e bas..." />
                 <button id="type-send-btn" class="btn btn-primary" type="button">Gönder</button>
                 <button id="live-voice-btn" class="btn" type="button" title="Sesli Yazdır">🎙️</button>
               </div>

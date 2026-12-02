@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const savedSens = Number(localStorage.getItem("pc_panel_touch_sens") || "2.6");
+  const savedSens = Number(localStorage.getItem("pc_panel_touch_sens") || "4.5");
   const state = {
     controlWs: null,
     screenWs: null,
@@ -21,7 +21,9 @@
     muted: false,
     lastBlobUrl: null,
     remoteState: null,
-    touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.0, Math.min(5.0, savedSens)) : 2.6,
+    touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.5, Math.min(8.0, savedSens)) : 4.5,
+    dragLocked: false,
+    screenTouchMode: "left",
     historyCpu: [],
     historyRam: [],
     historyGpu: [],
@@ -997,14 +999,14 @@
           $("fs-toolbar").classList.add("hidden");
           $("fs-fab").classList.remove("open");
         }
-      }, 4500);
+      }, 6500);
     }
   }
 
   function setPseudoFullscreen(enabled) {
     $("screen-box").classList.toggle("pseudo-fullscreen", enabled);
     $("fs-fab").classList.toggle("hidden", !enabled);
-    setFsToolbarOpen(false);
+    setFsToolbarOpen(enabled);
     if (!enabled) {
       $("fs-kbd-bar").classList.add("hidden");
     }
@@ -1017,18 +1019,108 @@
   });
 
   $("fs-fab").addEventListener("touchstart", (e) => e.stopPropagation());
+  $("fs-toolbar").addEventListener("touchstart", (e) => e.stopPropagation());
+  $("fs-toolbar").addEventListener("click", (e) => e.stopPropagation());
 
   function syncTapModeButtons(mode) {
-    $("tap-mode-select").value = mode;
-    $("fs-mode-left").classList.toggle("active", mode === "left");
-    $("fs-mode-double").classList.toggle("active", mode === "double");
-    $("fs-mode-right").classList.toggle("active", mode === "right");
+    const valid = ["left", "double", "right", "cursor", "drag"].includes(mode) ? mode : "left";
+    state.screenTouchMode = valid;
+    if ($("tap-mode-select")) $("tap-mode-select").value = valid;
+    if ($("fs-mode-left")) $("fs-mode-left").classList.toggle("active", valid === "left");
+    if ($("fs-mode-double")) $("fs-mode-double").classList.toggle("active", valid === "double");
+    if ($("fs-mode-right")) $("fs-mode-right").classList.toggle("active", valid === "right");
+    if ($("fs-mode-cursor")) $("fs-mode-cursor").classList.toggle("active", valid === "cursor");
+    if ($("fs-mode-drag")) $("fs-mode-drag").classList.toggle("active", valid === "drag");
+    document.querySelectorAll("[data-screen-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.screenMode === valid);
+    });
   }
 
   $("tap-mode-select").addEventListener("change", (e) => syncTapModeButtons(e.target.value));
+  document.querySelectorAll("[data-screen-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => syncTapModeButtons(btn.dataset.screenMode));
+  });
   $("fs-mode-left").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("left"); setFsToolbarOpen(true); });
   $("fs-mode-double").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("double"); setFsToolbarOpen(true); });
   $("fs-mode-right").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("right"); setFsToolbarOpen(true); });
+  if ($("fs-mode-cursor")) {
+    $("fs-mode-cursor").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("cursor"); setFsToolbarOpen(true); });
+  }
+  if ($("fs-mode-drag")) {
+    $("fs-mode-drag").addEventListener("click", (e) => { e.stopPropagation(); syncTapModeButtons("drag"); setFsToolbarOpen(true); });
+  }
+  syncTapModeButtons(state.screenTouchMode);
+
+  function bindLiveTypeInput(inputEl, onEnterSubmit = null) {
+    if (!inputEl) return { reset: () => {} };
+    let prev = "";
+    let composing = false;
+
+    const sendKey = (key) => {
+      if (!sendControl({ type: "key_press", key })) {
+        api("/api/input/key", { method: "POST", body: JSON.stringify({ key }) }).catch(() => {});
+      }
+    };
+
+    const sendTxt = (text) => {
+      if (!text) return;
+      if (!sendControl({ type: "type_text", text })) {
+        api("/api/input/key", { method: "POST", body: JSON.stringify({ text }) }).catch(() => {});
+      }
+    };
+
+    const syncDiff = (nextVal) => {
+      if (nextVal === prev) return;
+      let prefix = 0;
+      const limit = Math.min(prev.length, nextVal.length);
+      while (prefix < limit && prev[prefix] === nextVal[prefix]) prefix++;
+      const delCount = prev.length - prefix;
+      const added = nextVal.slice(prefix);
+      for (let i = 0; i < delCount; i++) sendKey("backspace");
+      if (added) sendTxt(added);
+      prev = nextVal;
+      if (prev.length > 48) {
+        inputEl.value = prev.slice(-12);
+        prev = inputEl.value;
+      }
+    };
+
+    inputEl.addEventListener("compositionstart", () => { composing = true; });
+    inputEl.addEventListener("compositionend", () => {
+      composing = false;
+      syncDiff(inputEl.value);
+    });
+    inputEl.addEventListener("input", () => {
+      if (!composing) syncDiff(inputEl.value);
+    });
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (onEnterSubmit && !inputEl.value) {
+          onEnterSubmit();
+        } else {
+          sendKey("enter");
+          inputEl.value = "";
+          prev = "";
+        }
+      } else if (e.key === "Backspace" && inputEl.value === "" && prev === "") {
+        e.preventDefault();
+        sendKey("backspace");
+      } else if (e.key === "Escape") {
+        sendKey("esc");
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        sendKey("tab");
+      }
+    });
+
+    return {
+      reset: () => {
+        inputEl.value = "";
+        prev = "";
+      },
+    };
+  }
 
   $("fs-kbd-toggle").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1039,19 +1131,19 @@
     }
   });
 
+  const fsLiveCtl = bindLiveTypeInput($("fs-type-input"));
+
   async function sendFsTypedText() {
     const text = $("fs-type-input").value;
-    if (!text) return;
-    if (!sendControl({ type: "type_text", text })) {
-      await api("/api/input/key", { method: "POST", body: JSON.stringify({ text }) }).catch((e) => toast(e.message, true));
+    if (text) {
+      fsLiveCtl.reset();
     }
-    $("fs-type-input").value = "";
+    if (!sendControl({ type: "key_press", key: "enter" })) {
+      await api("/api/input/key", { method: "POST", body: JSON.stringify({ key: "enter" }) }).catch((e) => toast(e.message, true));
+    }
   }
 
   $("fs-type-send").addEventListener("click", (e) => { e.stopPropagation(); sendFsTypedText(); });
-  $("fs-type-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") sendFsTypedText();
-  });
   $("fs-kbd-bar").addEventListener("click", (e) => e.stopPropagation());
   $("fs-kbd-bar").addEventListener("touchstart", (e) => e.stopPropagation());
 
@@ -1165,29 +1257,38 @@
     setTimeout(() => dot.remove(), 460);
   }
 
+  function clientToScreenNorm(surface, clientX, clientY) {
+    const rect = surface ? surface.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const relY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const roi = state.screenRoi || { left: 0, top: 0, w: 1, h: 1 };
+    return {
+      nx: Math.max(0, Math.min(1, roi.left + relX * roi.w)),
+      ny: Math.max(0, Math.min(1, roi.top + relY * roi.h)),
+      rect,
+      roi,
+    };
+  }
+
   function triggerScreenTap(clientX, clientY, overrideButton = null, overrideDouble = null) {
     if (state.remoteLocked) {
       toast("Kontrol devre dışı (İzleme Modu)", true);
       return;
     }
     const surface = activeScreenSurface();
-    const rect = surface ? surface.getBoundingClientRect() : null;
-    if (!rect || rect.width <= 0 || rect.height <= 0) return;
-    const relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const relY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    const roi = state.screenRoi || { left: 0, top: 0, w: 1, h: 1 };
-    const nx = Math.max(0, Math.min(1, roi.left + relX * roi.w));
-    const ny = Math.max(0, Math.min(1, roi.top + relY * roi.h));
-    const mode = $("tap-mode-select").value;
+    const pos = clientToScreenNorm(surface, clientX, clientY);
+    if (!pos) return;
+    const mode = state.screenTouchMode || $("tap-mode-select").value;
     const button = overrideButton || (mode === "right" ? "right" : "left");
     const double = overrideDouble !== null ? overrideDouble : mode === "double";
     const monitor = Number($("monitor-select").value || 1);
 
     showTapRipple(clientX, clientY);
-    if (!sendControl({ type: "tap_screen", nx, ny, monitor, button, double })) {
+    if (!sendControl({ type: "tap_screen", nx: pos.nx, ny: pos.ny, monitor, button, double })) {
       api("/api/input/mouse", {
         method: "POST",
-        body: JSON.stringify({ action: "tap", nx, ny, monitor, button, double }),
+        body: JSON.stringify({ action: "tap", nx: pos.nx, ny: pos.ny, monitor, button, double }),
       }).catch((err) => toast(err.message, true));
     }
   }
@@ -1195,6 +1296,29 @@
   let pinchStartDist = null;
   let pinchStartZoom = 1.0;
   let panLastPushAt = 0;
+  let screenMoveRaf = null;
+  let screenMovePending = null;
+  let screenDraggingMouse = false;
+
+  function queueScreenMoveAbs(surface, clientX, clientY) {
+    const pos = clientToScreenNorm(surface, clientX, clientY);
+    if (!pos || state.remoteLocked) return;
+    screenMovePending = {
+      type: "move_abs",
+      nx: pos.nx,
+      ny: pos.ny,
+      monitor: Number($("monitor-select").value || 1),
+    };
+    if (screenMoveRaf === null) {
+      screenMoveRaf = requestAnimationFrame(() => {
+        screenMoveRaf = null;
+        if (screenMovePending) {
+          sendControl(screenMovePending);
+          screenMovePending = null;
+        }
+      });
+    }
+  }
 
   [screenImg, screenCanvas].filter(Boolean).forEach((surface) => {
     surface.addEventListener("touchstart", (e) => {
@@ -1202,19 +1326,44 @@
       lastScreenTouchAt = Date.now();
       clearTimeout(screenLongPressTimer);
       screenLongPressed = false;
+      const mode = state.screenTouchMode || $("tap-mode-select").value;
 
       if (e.touches.length === 1) {
         const t = e.touches[0];
-        screenTouchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, moved: false };
+        screenTouchStart = {
+          x: t.clientX,
+          y: t.clientY,
+          lastX: t.clientX,
+          lastY: t.clientY,
+          moved: false,
+          mode,
+          dragActive: false,
+        };
         screenTwoFingerTap = false;
         pinchStartDist = null;
-        screenLongPressTimer = setTimeout(() => {
-          if (screenTouchStart && !screenTouchStart.moved) {
-            screenLongPressed = true;
-            triggerScreenTap(t.clientX, t.clientY, "right", false);
+
+        if (mode === "drag" && !state.remoteLocked) {
+          const pos = clientToScreenNorm(surface, t.clientX, t.clientY);
+          const monitor = Number($("monitor-select").value || 1);
+          if (pos) {
+            sendControl({ type: "move_abs", nx: pos.nx, ny: pos.ny, monitor });
+            sendControl({ type: "mouse_down", button: "left" });
+            screenTouchStart.dragActive = true;
           }
-        }, 450);
+        } else if (mode === "cursor" && !state.remoteLocked) {
+          queueScreenMoveAbs(surface, t.clientX, t.clientY);
+        } else {
+          screenLongPressTimer = setTimeout(() => {
+            if (screenTouchStart && !screenTouchStart.moved) {
+              screenLongPressed = true;
+              triggerScreenTap(t.clientX, t.clientY, "right", false);
+            }
+          }, 450);
+        }
       } else if (e.touches.length === 2) {
+        if (screenTouchStart && screenTouchStart.dragActive) {
+          sendControl({ type: "mouse_up", button: "left" });
+        }
         screenTouchStart = null;
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -1223,6 +1372,9 @@
         screenTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         screenTwoFingerTap = true;
       } else if (e.touches.length === 3 && $("screen-box").classList.contains("pseudo-fullscreen")) {
+        if (screenTouchStart && screenTouchStart.dragActive) {
+          sendControl({ type: "mouse_up", button: "left" });
+        }
         screenTouchStart = null;
         screenTwoFingerTap = false;
         setPseudoFullscreen(false);
@@ -1235,9 +1387,14 @@
         const t = e.touches[0];
         const totalDx = t.clientX - screenTouchStart.x;
         const totalDy = t.clientY - screenTouchStart.y;
-        if (Math.hypot(totalDx, totalDy) > 12) {
+        const mode = screenTouchStart.mode;
+        if (Math.hypot(totalDx, totalDy) > 8) {
           screenTouchStart.moved = true;
           clearTimeout(screenLongPressTimer);
+        }
+        if (mode === "cursor" || mode === "drag") {
+          queueScreenMoveAbs(surface, t.clientX, t.clientY);
+          return;
         }
         if (screenTouchStart.moved && state.zoom > 1.05) {
           const rect = surface.getBoundingClientRect();
@@ -1292,13 +1449,21 @@
       lastScreenTouchAt = Date.now();
       clearTimeout(screenLongPressTimer);
 
-      if (screenTwoFingerTap && e.touches.length === 0) {
+      if (screenTouchStart && screenTouchStart.dragActive && e.touches.length === 0) {
+        if (screenMovePending) {
+          sendControl(screenMovePending);
+          screenMovePending = null;
+        }
+        sendControl({ type: "mouse_up", button: "left" });
+        screenTouchStart.dragActive = false;
+        showTapRipple(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+      } else if (screenTwoFingerTap && e.touches.length === 0) {
         const t = e.changedTouches[0];
         triggerScreenTap(t.clientX, t.clientY, "right", false);
         screenTwoFingerTap = false;
       } else if (screenTouchStart && !screenTouchStart.moved && !screenLongPressed && e.changedTouches.length === 1) {
         const t = e.changedTouches[0];
-        triggerScreenTap(t.clientX, t.clientY);
+        triggerScreenTap(t.clientX, t.clientY, screenTouchStart.mode === "cursor" ? "left" : null);
       }
       if (e.touches.length === 0) {
         screenTouchStart = null;
@@ -1307,40 +1472,197 @@
       }
     }, { passive: false });
 
+    surface.addEventListener("mousedown", (e) => {
+      if (Date.now() - lastScreenTouchAt < 500 || e.button !== 0) return;
+      const mode = state.screenTouchMode || $("tap-mode-select").value;
+      if (mode === "drag" && !state.remoteLocked) {
+        screenDraggingMouse = "drag";
+        const pos = clientToScreenNorm(surface, e.clientX, e.clientY);
+        const monitor = Number($("monitor-select").value || 1);
+        if (pos) {
+          sendControl({ type: "move_abs", nx: pos.nx, ny: pos.ny, monitor });
+          sendControl({ type: "mouse_down", button: "left" });
+        }
+      } else if (mode === "cursor" && !state.remoteLocked) {
+        screenDraggingMouse = "cursor";
+        queueScreenMoveAbs(surface, e.clientX, e.clientY);
+      }
+    });
+
+    surface.addEventListener("mousemove", (e) => {
+      if (!screenDraggingMouse || Date.now() - lastScreenTouchAt < 500) return;
+      queueScreenMoveAbs(surface, e.clientX, e.clientY);
+    });
+
     surface.addEventListener("click", (e) => {
       if (Date.now() - lastScreenTouchAt < 500) return;
+      if (screenDraggingMouse) {
+        screenDraggingMouse = false;
+        return;
+      }
       triggerScreenTap(e.clientX, e.clientY);
     });
   });
 
-  // High-responsiveness touchpad engine (RAF coalescing + sub-pixel remainder + velocity curve)
-  function syncTouchSensButtons() {
+  window.addEventListener("mouseup", () => {
+    if (screenDraggingMouse === "drag") {
+      sendControl({ type: "mouse_up", button: "left" });
+    }
+    if (screenDraggingMouse) {
+      setTimeout(() => { screenDraggingMouse = false; }, 0);
+    }
+  });
+
+  // Zero-lag HTML5 Canvas Trackpad + RAF coalescing + velocity ergonomics + Scroll Rail
+  const sensRange = $("touch-sens-range");
+  const sensValEl = $("touch-sens-val");
+  const dragLockBtn = $("drag-lock-btn");
+  const pad = $("touchpad");
+  const padFx = $("touchpad-fx");
+
+  function setTouchSensitivity(rawVal) {
+    const val = Math.max(1.5, Math.min(8.0, Number(rawVal) || 4.5));
+    state.touchSensitivity = val;
+    if (sensRange) sensRange.value = String(val);
+    if (sensValEl) sensValEl.textContent = `${val.toFixed(val % 1 === 0 ? 1 : 2).replace(/\.00$/, ".0")}x`;
+    try {
+      localStorage.setItem("pc_panel_touch_sens", String(val));
+    } catch (_) {}
+
     const btns = document.querySelectorAll("[data-sens]");
     let bestBtn = null;
     let bestDiff = Infinity;
     btns.forEach((btn) => {
       btn.classList.remove("active");
-      const diff = Math.abs(Number(btn.dataset.sens) - state.touchSensitivity);
+      const diff = Math.abs(Number(btn.dataset.sens) - val);
       if (diff < bestDiff) {
         bestDiff = diff;
         bestBtn = btn;
       }
     });
-    if (bestBtn) bestBtn.classList.add("active");
+    if (bestBtn && bestDiff <= 1.25) bestBtn.classList.add("active");
   }
 
+  if (sensRange) {
+    sensRange.addEventListener("input", (e) => setTouchSensitivity(e.target.value));
+  }
   document.querySelectorAll("[data-sens]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.touchSensitivity = Number(btn.dataset.sens) || 2.6;
-      try {
-        localStorage.setItem("pc_panel_touch_sens", String(state.touchSensitivity));
-      } catch (_) {}
-      syncTouchSensButtons();
-    });
+    btn.addEventListener("click", () => setTouchSensitivity(btn.dataset.sens));
   });
-  syncTouchSensButtons();
+  setTouchSensitivity(state.touchSensitivity);
 
-  const pad = $("touchpad");
+  function setDragLocked(locked) {
+    const next = Boolean(locked);
+    if (next === state.dragLocked) return;
+    state.dragLocked = next;
+    if (dragLockBtn) dragLockBtn.classList.toggle("active", next);
+    if (pad) pad.classList.toggle("drag-locked", next);
+    sendControl({ type: next ? "mouse_down" : "mouse_up", button: "left" });
+  }
+
+  if (dragLockBtn) {
+    dragLockBtn.addEventListener("click", () => {
+      if (state.remoteLocked) {
+        toast("Kontrol devre dışı (İzleme Modu)", true);
+        return;
+      }
+      setDragLocked(!state.dragLocked);
+    });
+  }
+
+  // HTML5 <canvas> visual trail & tap ripple feedback
+  const fxTrail = [];
+  const fxRipples = [];
+  let fxRafId = null;
+
+  function syncPadCanvasSize() {
+    if (!pad || !padFx) return null;
+    const rect = pad.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.round(rect.width * dpr);
+    const h = Math.round(rect.height * dpr);
+    if (padFx.width !== w || padFx.height !== h) {
+      padFx.width = w;
+      padFx.height = h;
+    }
+    return { rect, dpr };
+  }
+
+  function renderPadFx() {
+    fxRafId = null;
+    if (!padFx) return;
+    const ctx = padFx.getContext("2d");
+    if (!ctx) return;
+    const now = performance.now();
+    ctx.clearRect(0, 0, padFx.width, padFx.height);
+
+    for (let i = fxTrail.length - 1; i >= 0; i--) {
+      if (now - fxTrail[i].t > 320) fxTrail.splice(i, 1);
+    }
+    for (let i = fxRipples.length - 1; i >= 0; i--) {
+      if (now - fxRipples[i].t > 420) fxRipples.splice(i, 1);
+    }
+
+    if (fxTrail.length > 1) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let i = 1; i < fxTrail.length; i++) {
+        const a = fxTrail[i - 1];
+        const b = fxTrail[i];
+        if (b.break) continue;
+        const life = 1 - (now - b.t) / 320;
+        if (life <= 0) continue;
+        ctx.strokeStyle = state.dragLocked
+          ? `rgba(245, 158, 11, ${(life * 0.72).toFixed(3)})`
+          : `rgba(56, 189, 248, ${(life * 0.72).toFixed(3)})`;
+        ctx.lineWidth = Math.max(2, life * 7);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+
+    const head = fxTrail[fxTrail.length - 1];
+    if (head && now - head.t < 150) {
+      ctx.fillStyle = state.dragLocked ? "rgba(251, 191, 36, 0.35)" : "rgba(56, 189, 248, 0.35)";
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    fxRipples.forEach((rp) => {
+      const p = (now - rp.t) / 420;
+      const radius = 8 + p * 34;
+      ctx.strokeStyle = `rgba(56, 189, 248, ${((1 - p) * 0.85).toFixed(3)})`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    if (fxTrail.length || fxRipples.length) {
+      fxRafId = requestAnimationFrame(renderPadFx);
+    }
+  }
+
+  function pushPadFx(clientX, clientY, isTap = false, isBreak = false) {
+    const info = syncPadCanvasSize();
+    if (!info) return;
+    const x = (clientX - info.rect.left) * info.dpr;
+    const y = (clientY - info.rect.top) * info.dpr;
+    if (isTap) {
+      fxRipples.push({ x, y, t: performance.now() });
+    } else {
+      fxTrail.push({ x, y, t: performance.now(), break: isBreak });
+      if (fxTrail.length > 42) fxTrail.shift();
+    }
+    if (fxRafId === null) {
+      fxRafId = requestAnimationFrame(renderPadFx);
+    }
+  }
+
   let lastTouch = null;
   let touchStartPos = null;
   let totalDist = 0;
@@ -1351,15 +1673,14 @@
   let remY = 0;
   let pendingScroll = 0;
   let padRafId = null;
-
-  let padFlushTimer = null;
-  const padMinIntervalMs = isRemoteOrigin() ? 26 : 12;
+  let lastPadTapAt = 0;
+  let holdDragActive = false;
+  let lastPadTouchAt = 0;
 
   function flushPadMotion(force = false) {
     padRafId = null;
-    padFlushTimer = null;
-    if (!force && state.controlWs && state.controlWs.bufferedAmount > 2048) {
-      padFlushTimer = setTimeout(() => flushPadMotion(false), padMinIntervalMs);
+    if (!force && state.controlWs && state.controlWs.bufferedAmount > 65536) {
+      padRafId = requestAnimationFrame(() => flushPadMotion(false));
       return;
     }
 
@@ -1379,17 +1700,25 @@
   }
 
   function schedulePadFlush() {
-    if (padFlushTimer === null && padRafId === null) {
-      if (isRemoteOrigin()) {
-        padFlushTimer = setTimeout(() => flushPadMotion(false), padMinIntervalMs);
-      } else {
-        padRafId = requestAnimationFrame(() => flushPadMotion(false));
-      }
+    if (padRafId === null) {
+      padRafId = requestAnimationFrame(() => flushPadMotion(false));
     }
+  }
+
+  function applyPadDelta(rawDx, rawDy, dt) {
+    const dist = Math.hypot(rawDx, rawDy);
+    if (dist <= 0) return;
+    const speed = dist / Math.max(4, Math.min(64, dt));
+    const curve = 0.95 + Math.min(3.4, Math.pow(speed, 1.15) * 1.65);
+    const gain = state.touchSensitivity * curve;
+    remX += rawDx * gain * 1.12;
+    remY += rawDy * gain;
+    schedulePadFlush();
   }
 
   pad.addEventListener("touchstart", (e) => {
     e.preventDefault();
+    lastPadTouchAt = Date.now();
     pad.classList.add("touching");
     const now = performance.now();
     if (e.touches.length === 1) {
@@ -1399,6 +1728,8 @@
       totalDist = 0;
       touchMoved = false;
       twoFingerTap = false;
+      holdDragActive = now - lastPadTapAt < 250;
+      pushPadFx(t.clientX, t.clientY, false, true);
     } else if (e.touches.length === 2) {
       lastTwoFingerY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       twoFingerTap = true;
@@ -1414,25 +1745,24 @@
       const t = e.touches[0];
       const rawDx = t.clientX - lastTouch.x;
       const rawDy = t.clientY - lastTouch.y;
-      const dt = Math.max(4, Math.min(80, now - lastTouch.t));
+      const dt = now - lastTouch.t;
       const dist = Math.hypot(rawDx, rawDy);
       if (dist > 0) {
-        const vel = dist / dt; // px per ms
-        const accel = 1 + Math.min(2.2, vel * 1.45);
-        const gain = state.touchSensitivity * accel;
-        remX += rawDx * gain;
-        remY += rawDy * gain;
+        if (holdDragActive && !touchMoved && !state.dragLocked) {
+          sendControl({ type: "mouse_down", button: "left" });
+        }
+        applyPadDelta(rawDx, rawDy, dt);
+        pushPadFx(t.clientX, t.clientY, false, false);
         totalDist += dist;
         if (totalDist > 7) touchMoved = true;
         lastTouch = { x: t.clientX, y: t.clientY, t: now };
-        schedulePadFlush();
       }
     } else if (e.touches.length === 2 && lastTwoFingerY !== null) {
       const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       const dy = curY - lastTwoFingerY;
       if (Math.abs(dy) > 2) {
         if (Math.abs(dy) > 6) twoFingerTap = false;
-        pendingScroll += dy * -6;
+        pendingScroll += dy * -7;
         lastTwoFingerY = curY;
         schedulePadFlush();
       }
@@ -1440,6 +1770,8 @@
   }, { passive: false });
 
   function finishPadTouch(e) {
+    lastPadTouchAt = Date.now();
+    const now = performance.now();
     if (padRafId !== null) {
       cancelAnimationFrame(padRafId);
       padRafId = null;
@@ -1447,13 +1779,26 @@
     flushPadMotion(true);
 
     if (e.type === "touchend") {
-      const elapsed = touchStartPos ? performance.now() - touchStartPos.t : 999;
-      if (!touchMoved && e.changedTouches.length === 1 && elapsed < 260) {
-        sendControl({ type: "mouse_click", button: "left", double: false });
+      e.preventDefault();
+      const elapsed = touchStartPos ? now - touchStartPos.t : 999;
+      if (holdDragActive && touchMoved && !state.dragLocked) {
+        sendControl({ type: "mouse_up", button: "left" });
+        holdDragActive = false;
+      } else if (!touchMoved && e.changedTouches.length === 1 && elapsed < 280) {
+        if (state.dragLocked) {
+          setDragLocked(false);
+        } else {
+          sendControl({ type: "mouse_click", button: "left", double: false });
+        }
+        if (touchStartPos) pushPadFx(touchStartPos.x, touchStartPos.y, true, true);
+        lastPadTapAt = now;
       } else if (twoFingerTap && e.touches.length === 0) {
         sendControl({ type: "mouse_click", button: "right", double: false });
         twoFingerTap = false;
       }
+    } else if (holdDragActive && !state.dragLocked) {
+      sendControl({ type: "mouse_up", button: "left" });
+      holdDragActive = false;
     }
 
     if (e.touches.length === 0) {
@@ -1464,15 +1809,142 @@
       remX = 0;
       remY = 0;
       pendingScroll = 0;
+      holdDragActive = false;
     }
   }
 
-  pad.addEventListener("touchend", finishPadTouch);
+  pad.addEventListener("touchend", finishPadTouch, { passive: false });
   pad.addEventListener("touchcancel", finishPadTouch);
+
+  // Desktop mouse drag support on trackpad
+  let mousePadLast = null;
+  let mousePadMoved = false;
+  pad.addEventListener("mousedown", (e) => {
+    if (Date.now() - lastPadTouchAt < 500 || e.button !== 0) return;
+    pad.classList.add("touching");
+    mousePadLast = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, t: performance.now() };
+    mousePadMoved = false;
+    pushPadFx(e.clientX, e.clientY, false, true);
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!mousePadLast) return;
+    const now = performance.now();
+    const rawDx = e.clientX - mousePadLast.x;
+    const rawDy = e.clientY - mousePadLast.y;
+    applyPadDelta(rawDx, rawDy, now - mousePadLast.t);
+    pushPadFx(e.clientX, e.clientY, false, false);
+    if (Math.hypot(e.clientX - mousePadLast.startX, e.clientY - mousePadLast.startY) > 6) {
+      mousePadMoved = true;
+    }
+    mousePadLast.x = e.clientX;
+    mousePadLast.y = e.clientY;
+    mousePadLast.t = now;
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!mousePadLast) return;
+    pad.classList.remove("touching");
+    flushPadMotion(true);
+    if (!mousePadMoved) {
+      if (state.dragLocked) setDragLocked(false);
+      else sendControl({ type: "mouse_click", button: "left", double: false });
+      pushPadFx(mousePadLast.startX, mousePadLast.startY, true, true);
+    }
+    mousePadLast = null;
+    remX = 0;
+    remY = 0;
+  });
+
+  // Dedicated 1-finger vertical Scroll Rail
+  const scrollRail = $("scroll-rail");
+  const scrollThumb = $("scroll-thumb");
+  if (scrollRail) {
+    let railLastY = null;
+    let railOffset = 0;
+    let railAccum = 0;
+    let railRaf = null;
+    let lastRailTouchAt = 0;
+
+    const flushRail = () => {
+      railRaf = null;
+      if (railAccum !== 0) {
+        const d = railAccum;
+        railAccum = 0;
+        sendControl({ type: "mouse_scroll", delta: d });
+      }
+      if (scrollThumb) {
+        scrollThumb.style.transform = `translateY(${Math.max(-52, Math.min(52, railOffset))}px)`;
+      }
+    };
+
+    const stepRail = (clientY) => {
+      if (railLastY === null) return;
+      const dy = clientY - railLastY;
+      railLastY = clientY;
+      railOffset = Math.max(-52, Math.min(52, railOffset + dy * 0.7));
+      railAccum += Math.round(dy * -7.5);
+      if (railRaf === null) railRaf = requestAnimationFrame(flushRail);
+    };
+
+    const endRail = () => {
+      railLastY = null;
+      railOffset = 0;
+      scrollRail.classList.remove("active");
+      flushRail();
+      if (scrollThumb) scrollThumb.style.transform = "translateY(0)";
+    };
+
+    scrollRail.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      lastRailTouchAt = Date.now();
+      railLastY = e.touches[0].clientY;
+      scrollRail.classList.add("active");
+    }, { passive: false });
+    scrollRail.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      stepRail(e.touches[0].clientY);
+    }, { passive: false });
+    scrollRail.addEventListener("touchend", endRail);
+    scrollRail.addEventListener("touchcancel", endRail);
+
+    scrollRail.addEventListener("mousedown", (e) => {
+      if (Date.now() - lastRailTouchAt < 500 || e.button !== 0) return;
+      railLastY = e.clientY;
+      scrollRail.classList.add("active");
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (railLastY !== null && scrollRail.classList.contains("active") && Date.now() - lastRailTouchAt >= 500) {
+        stepRail(e.clientY);
+      }
+    });
+    window.addEventListener("mouseup", () => {
+      if (scrollRail.classList.contains("active") && Date.now() - lastRailTouchAt >= 500) {
+        endRail();
+      }
+    });
+  }
+
+  if ($("pad-dblclick-btn")) {
+    $("pad-dblclick-btn").addEventListener("click", () => {
+      if (!sendControl({ type: "mouse_click", button: "left", double: true })) {
+        api("/api/input/mouse", { method: "POST", body: JSON.stringify({ action: "click", button: "left", double: true }) });
+      }
+    });
+  }
+
+  const instantTypeCtl = bindLiveTypeInput($("live-type-instant"));
+  if ($("live-instant-clear")) {
+    $("live-instant-clear").addEventListener("click", () => {
+      instantTypeCtl.reset();
+      $("live-type-instant").focus();
+    });
+  }
 
   document.querySelectorAll("[data-click]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const button = btn.dataset.click;
+      if (state.dragLocked) setDragLocked(false);
       if (!sendControl({ type: "mouse_click", button, double: false })) {
         api("/api/input/mouse", { method: "POST", body: JSON.stringify({ action: "click", button }) });
       }

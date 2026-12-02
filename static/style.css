@@ -762,11 +762,45 @@ button, input, select, textarea {
   100% { transform: scale(1.75); opacity: 0; }
 }
 
+.screen-mode-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 9px;
+}
+
+.mode-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: rgba(11, 17, 30, 0.9);
+  color: var(--muted);
+  border-radius: 10px;
+  padding: 7px 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.mode-chip:active {
+  transform: scale(0.96);
+}
+
+.mode-chip.active {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.28), rgba(14, 165, 233, 0.16));
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #f0f9ff;
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.18);
+}
+
 .zoom-bar {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr)) 1.35fr auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 1.4fr;
   gap: 6px;
-  margin-top: 9px;
+  margin-top: 7px;
 }
 
 .zoom-btn {
@@ -790,14 +824,118 @@ button, input, select, textarea {
   color: #fff;
 }
 
+/* ---- Zero-Lag HTML5 Speed Slider, Touchpad Stage & Scroll Rail ---- */
+.pad-speed-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  background: rgba(7, 11, 20, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 14px;
+}
+
+.pad-speed-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.speed-val {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: #38bdf8;
+  font-variant-numeric: tabular-nums;
+}
+
+.html5-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.25), rgba(56, 189, 248, 0.75));
+  outline: none;
+  cursor: pointer;
+}
+
+.html5-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #0b1120;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.65);
+  cursor: pointer;
+}
+
+.html5-range::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #0b1120;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.65);
+  cursor: pointer;
+}
+
+.speed-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.speed-chip {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.82);
+  color: var(--muted);
+  border-radius: 9px;
+  padding: 6px 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.speed-chip:active {
+  transform: scale(0.95);
+}
+
+.speed-chip.active {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: var(--accent);
+  color: #f8fafc;
+}
+
+.speed-chip-drag.active {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: #f59e0b;
+  color: #fef3c7;
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.28);
+}
+
+.touchpad-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48px;
+  gap: 8px;
+  align-items: stretch;
+}
+
 .touchpad {
-  height: 152px;
+  position: relative;
+  min-height: 215px;
+  height: clamp(205px, 31vh, 275px);
   background:
-    radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px),
-    radial-gradient(circle at center, rgba(56, 189, 248, 0.08), rgba(4, 7, 13, 0.94));
+    radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.12), rgba(4, 7, 13, 0.96));
   background-size: 18px 18px, 100% 100%;
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  border-radius: 16px;
+  border: 1.5px solid rgba(56, 189, 248, 0.34);
+  border-radius: 18px;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -806,25 +944,96 @@ button, input, select, textarea {
   padding: 14px;
   touch-action: none;
   user-select: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  -webkit-user-select: none;
+  cursor: crosshair;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.touchpad-fx {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.pad-overlay-copy {
+  position: relative;
+  z-index: 2;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+.touchpad.touching .pad-overlay-copy {
+  opacity: 0.28;
 }
 
 .pad-title {
   font-weight: 700;
-  font-size: 0.9rem;
+  font-size: 0.94rem;
   margin-bottom: 4px;
+  color: #e2e8f0;
 }
 
 .touchpad.touching {
   border-color: var(--accent);
-  box-shadow: inset 0 0 32px rgba(56, 189, 248, 0.18);
+  box-shadow: inset 0 0 38px rgba(56, 189, 248, 0.22), 0 0 18px rgba(56, 189, 248, 0.16);
 }
 
-.pad-header-row {
+.touchpad.drag-locked {
+  border-color: #f59e0b;
+  box-shadow: inset 0 0 32px rgba(245, 158, 11, 0.2);
+}
+
+.scroll-rail {
+  position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  padding: 10px 4px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.92), rgba(5, 9, 17, 0.96));
+  border: 1px solid rgba(56, 189, 248, 0.26);
+  touch-action: none;
+  user-select: none;
+  cursor: ns-resize;
+}
+
+.scroll-rail.active {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 18px rgba(56, 189, 248, 0.22);
+}
+
+.scroll-arrow {
+  font-size: 0.65rem;
+  color: rgba(148, 163, 184, 0.85);
+  pointer-events: none;
+}
+
+.scroll-label {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: rgba(148, 163, 184, 0.68);
+  pointer-events: none;
+}
+
+.scroll-thumb {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 34px;
+  margin-top: -17px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.24);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  pointer-events: none;
+  transition: transform 0.08s ease-out;
 }
 
 .touchpad-btns {
@@ -833,9 +1042,59 @@ button, input, select, textarea {
   gap: 6px;
 }
 
-@media (max-width: 380px) {
+.pad-action-btn {
+  min-height: 44px;
+  font-weight: 700;
+}
+
+.cockpit-instant-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.instant-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input-compact {
+  padding-right: 36px;
+  min-height: 40px;
+}
+
+.btn-ghost {
+  position: absolute;
+  right: 4px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+  padding: 4px 8px;
+}
+
+.cockpit-hotbar {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.cockpit-hotbar .btn {
+  padding: 8px 3px;
+  font-size: 0.72rem;
+  min-height: 36px;
+}
+
+@media (max-width: 440px) {
+  .screen-mode-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
   .touchpad-btns {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cockpit-hotbar {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
