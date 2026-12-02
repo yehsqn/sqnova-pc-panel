@@ -970,7 +970,7 @@
 
   bindSubTabs("data-media-panel", ["media-panel-remote", "media-panel-audio", "media-panel-power"]);
   bindSubTabs("data-files-panel", ["files-panel-mgr", "files-panel-clip"]);
-  bindSubTabs("data-apps-panel", ["apps-panel-apps", "apps-panel-wins", "apps-panel-procs", "apps-panel-shell"], (id) => {
+  bindSubTabs("data-apps-panel", ["apps-panel-telemetry", "apps-panel-apps", "apps-panel-wins", "apps-panel-procs", "apps-panel-shell"], (id) => {
     if (id === "apps-panel-wins") loadWindows();
     if (id === "apps-panel-procs") loadProcesses();
   });
@@ -1502,6 +1502,15 @@
   $("type-send-btn").addEventListener("click", sendTypedText);
   $("type-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendTypedText();
+  });
+
+  document.querySelectorAll("[data-key]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const key = btn.dataset.key;
+      if (!sendControl({ type: "key_press", key })) {
+        await api("/api/input/key", { method: "POST", body: JSON.stringify({ key }) }).catch((e) => toast(e.message, true));
+      }
+    });
   });
 
   document.querySelectorAll("[data-combo]").forEach((btn) => {

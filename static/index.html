@@ -1,634 +1,493 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="tr">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#060a14" />
+  <meta name="theme-color" content="#04060a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-title" content="sqnova PC" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>sqnova PC Kontrol</title>
-  <link rel="manifest" href="/manifest.json?v=sqnova11" />
-  <link rel="icon" href="/static/icon-192.png?v=sqnova11" type="image/png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova11" />
-  <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/static/apple-touch-icon.png?v=sqnova11" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova11" />
+  <meta name="apple-mobile-web-app-title" content="sqnova" />
+  <title>sqnova Control Cockpit</title>
+  <link rel="manifest" href="/static/manifest.json?v=sqnova12" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=sqnova12" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png?v=sqnova12" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-512.png?v=sqnova12" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png?v=sqnova12" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova12" />
 </head>
 <body>
-  <!-- PIN Login -->
-  <section id="auth-view" class="auth-screen">
-    <div class="auth-card">
-      <img src="/static/logo.png?v=sqnova11" alt="sqnova Software" class="auth-logo" />
-      <h1>PC Kontrol Paneli</h1>
-      <p>Devam etmek için bilgisayar terminalindeki PIN kodunu girin.</p>
-      <input id="pin-input" class="pin-input" type="password" inputmode="numeric" maxlength="16" placeholder="••••••" autocomplete="current-password" />
-      <button id="login-btn" class="btn btn-primary" style="width: 100%;">Bağlan</button>
-      <p id="auth-error" class="muted hidden" style="color: #fca5a5; margin-top: 12px;"></p>
-      <p class="brand-footer" style="margin-top: 18px; padding-top: 12px;">Bu bir <strong>sqnova software</strong> ürünüdür.</p>
-    </div>
-  </section>
-
-  <!-- Main App -->
-  <div id="app-view" class="app-shell hidden">
-    <header class="topbar">
-      <div class="topbar-title">
-        <img src="/static/icon-192.png?v=sqnova11" alt="sqnova" class="topbar-logo" />
-        <span id="pc-name">Bilgisayar</span>
-      </div>
-      <div class="topbar-actions">
-        <div class="status-pill">
-          <span id="ws-dot" class="dot"></span>
-          <span id="ws-status">Bağlanıyor</span>
+  <!-- Auth Gate -->
+  <div id="auth-view" class="auth-wrap">
+    <div class="auth-card glass-surface">
+      <div class="auth-brand">
+        <div class="auth-brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="44" height="44" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="authBg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#09111e"/>
+                <stop offset="100%" stop-color="#04060a"/>
+              </linearGradient>
+              <linearGradient id="authAcc" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="100%" stop-color="#818cf8"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#authBg)" stroke="rgba(56,189,248,0.35)" stroke-width="1.5"/>
+            <path d="M40 16 H25 C19.5 16 16 19.5 16 24.5 C16 29.5 19.5 32.5 25 32.5 H39 C44.5 32.5 48 35.5 48 40.5 C48 45.5 44.5 48 39 48 H20" fill="none" stroke="url(#authAcc)" stroke-width="6.5" stroke-linecap="round"/>
+            <circle cx="48" cy="18" r="4" fill="#38bdf8"/>
+          </svg>
         </div>
-        <button id="voice-open-btn" class="btn btn-sm btn-icon topbar-voice-btn" title="Sesli Komut">🎙️</button>
-        <button id="logout-btn" class="btn btn-sm" title="Çıkış">Çıkış</button>
+        <div class="auth-brand-text">
+          <span class="brand-word">sqnova</span>
+          <span class="brand-sub">SOFTWARE</span>
+        </div>
+      </div>
+      <div class="auth-header">
+        <h1>PC Kontrol Kokpiti</h1>
+        <p class="muted">Eşleştirilmiş QR oturumuyla bağlanın veya PIN koduyla oturumu açın.</p>
+      </div>
+
+      <div id="saved-auth-list" class="saved-pc-list hidden">
+        <div class="saved-pc-title">Kayıtlı Bilgisayarlar</div>
+        <div id="saved-auth-cards" class="saved-pc-cards"></div>
+      </div>
+
+      <input id="pin-input" class="input input-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN kodunu girin" />
+      <button id="login-btn" class="btn btn-primary btn-full" type="button">Kokpiti Aç</button>
+      <p id="auth-error" class="error-text hidden"></p>
+      <p class="brand-footer">Bu bir <strong>sqnova software</strong> ürünüdür.</p>
+    </div>
+  </div>
+
+  <!-- Cockpit Shell -->
+  <div id="app-view" class="app hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="26" height="26" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="topAcc" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#38bdf8"/>
+                  <stop offset="100%" stop-color="#818cf8"/>
+                </linearGradient>
+              </defs>
+              <rect width="64" height="64" rx="16" fill="#09111e" stroke="rgba(56,189,248,0.35)" stroke-width="2"/>
+              <path d="M40 16 H25 C19.5 16 16 19.5 16 24.5 C16 29.5 19.5 32.5 25 32.5 H39 C44.5 32.5 48 35.5 48 40.5 C48 45.5 44.5 48 39 48 H20" fill="none" stroke="url(#topAcc)" stroke-width="6.5" stroke-linecap="round"/>
+              <circle cx="48" cy="18" r="4" fill="#38bdf8"/>
+            </svg>
+          </span>
+          <div class="brand-stack">
+            <div class="brand-title-row">
+              <span class="brand-word-sm">sqnova</span>
+              <span class="brand-sub-sm">COCKPIT</span>
+            </div>
+            <div class="conn-pill">
+              <span id="ws-dot" class="dot offline"></span>
+              <span id="ws-status" class="muted">Bağlanıyor...</span>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="voice-open-btn" class="btn btn-sm topbar-voice-btn" type="button" title="Sesli Komut">🎙️ Ses</button>
+          <button id="screen-lock-btn" class="btn btn-sm" type="button" title="Telefondan Kontrol Kilidi">🔓 Kontrol Açık</button>
+          <button id="logout-btn" class="btn btn-sm btn-ghost" type="button" title="Çıkış Yap">Çıkış</button>
+        </div>
       </div>
     </header>
 
     <main class="content">
-      <!-- Tab 1: Overview -->
-      <section id="tab-overview" class="tab-panel">
-        <div class="card hero-strip">
-          <div class="hero-top">
-            <span id="sys-os-badge" class="live-badge">🖥️ Windows</span>
-            <span id="uptime-val" class="muted">Açık kalma: --</span>
-          </div>
-          <div class="hero-pills">
-            <div class="stat-pill">
-              <span class="stat-lbl">↓ İndirme</span>
-              <span id="net-down-val" class="stat-val">0 KB/s</span>
-            </div>
-            <div class="stat-pill">
-              <span class="stat-lbl">↑ Yükleme</span>
-              <span id="net-up-val" class="stat-val">0 KB/s</span>
-            </div>
-            <div class="stat-pill">
-              <span class="stat-lbl">🔊 Sistem Sesi</span>
-              <span id="overview-vol-badge" class="stat-val">--%</span>
-            </div>
-          </div>
-          <div class="hero-pills hero-pills-2">
-            <div class="stat-pill">
-              <span class="stat-lbl">🎮 GPU</span>
-              <span id="gpu-badge-val" class="stat-val">--</span>
-            </div>
-            <div class="stat-pill">
-              <span class="stat-lbl">📡 Ping</span>
-              <span id="ping-badge-val" class="stat-val">-- ms</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="metrics-grid">
-          <div class="metric-box">
-            <div class="metric-label">CPU</div>
-            <div id="cpu-val" class="metric-value">--%</div>
-            <div class="progress-track"><div id="cpu-bar" class="progress-fill" style="width: 0%"></div></div>
-            <div id="cpu-sub" class="muted" style="margin-top:6px;">-- çekirdek</div>
-          </div>
-          <div class="metric-box">
-            <div class="metric-label">RAM</div>
-            <div id="ram-val" class="metric-value">--%</div>
-            <div class="progress-track"><div id="ram-bar" class="progress-fill" style="width: 0%"></div></div>
-            <div id="ram-sub" class="muted" style="margin-top:6px;">-- / -- GB</div>
-          </div>
-          <div class="metric-box">
-            <div class="metric-label">Disk (Ana)</div>
-            <div id="disk-val" class="metric-value">--%</div>
-            <div class="progress-track"><div id="disk-bar" class="progress-fill" style="width: 0%"></div></div>
-            <div id="disk-sub" class="muted" style="margin-top:6px;">-- GB boş</div>
-          </div>
-          <div class="metric-box">
-            <div class="metric-label">Pil / Güç</div>
-            <div id="battery-val" class="metric-value">--</div>
-            <div class="progress-track"><div id="battery-bar" class="progress-fill" style="width: 0%"></div></div>
-            <div id="battery-sub" class="muted" style="margin-top:6px;">Masaüstü / AC</div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">Canlı Performans & Sistem</h2>
-            <div class="legend-row">
-              <span class="legend-pill"><span class="legend-dot" style="background:#38bdf8;"></span>CPU <span id="chart-cpu-now">--%</span></span>
-              <span class="legend-pill"><span class="legend-dot" style="background:#818cf8;"></span>RAM <span id="chart-ram-now">--%</span></span>
-            </div>
-          </div>
-          <div class="segmented segmented-4" style="margin-bottom: 12px;">
-            <button class="seg-btn active" data-detail-panel="detail-chart" type="button">📈 Grafik</button>
-            <button class="seg-btn" data-detail-panel="detail-cores" type="button">🧠 CPU</button>
-            <button class="seg-btn" data-detail-panel="detail-disks" type="button">💾 Disk</button>
-            <button class="seg-btn" data-detail-panel="detail-net" type="button">🌐 Ağ</button>
-          </div>
-          <div id="detail-chart" class="live-subpanel active" style="margin-top:0;">
-            <div class="sparkline-wrap">
-              <svg id="telemetry-svg" class="sparkline-svg" viewBox="0 0 300 90" preserveAspectRatio="none">
-                <defs>
-                  <linearGradient id="grad-cpu" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34" />
-                    <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0" />
-                  </linearGradient>
-                  <linearGradient id="grad-ram" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28" />
-                    <stop offset="100%" stop-color="#818cf8" stop-opacity="0.0" />
-                  </linearGradient>
-                </defs>
-                <line x1="0" y1="22.5" x2="300" y2="22.5" stroke="rgba(148,163,184,0.12)" stroke-dasharray="4 4" />
-                <line x1="0" y1="45" x2="300" y2="45" stroke="rgba(148,163,184,0.12)" stroke-dasharray="4 4" />
-                <line x1="0" y1="67.5" x2="300" y2="67.5" stroke="rgba(148,163,184,0.12)" stroke-dasharray="4 4" />
-                <path id="ram-area" fill="url(#grad-ram)" d="" />
-                <polyline id="ram-line" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="" />
-                <path id="cpu-area" fill="url(#grad-cpu)" d="" />
-                <polyline id="cpu-line" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="" />
-              </svg>
-            </div>
-          </div>
-          <div id="detail-cores" class="live-subpanel" style="margin-top:0;">
-            <div id="cpu-cores-grid" class="cores-grid"></div>
-          </div>
-          <div id="detail-disks" class="live-subpanel" style="margin-top:0;">
-            <div id="disks-list" class="list"></div>
-          </div>
-          <div id="detail-net" class="live-subpanel" style="margin-top:0;">
-            <div id="net-totals" class="net-totals-bar">
-              <span>Toplam Alınan: --</span>
-              <span>Toplam Gönderilen: --</span>
-            </div>
-            <div id="ip-list" class="list"></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">Hızlı Eylemler</h2>
-          </div>
-          <div class="btn-grid">
-            <button class="btn" data-power="lock">🔒 Ekranı Kilitle</button>
-            <button id="btn-quick-mute" class="btn">🔇 Sesi Kapat / Aç</button>
-            <button class="btn" data-power="monitor_off">🌑 Ekranı Kapat</button>
-            <button class="btn" data-power="monitor_on">☀️ Ekranı Aç</button>
-            <button id="btn-remote-lock" class="btn">🛡️ Kontrolü Kapat</button>
-            <button id="btn-pc-input-lock" class="btn">⌨️ PC Fare/Klavye Kilitle</button>
-            <button id="btn-quick-shot" class="btn btn-full">📸 Ekran Görüntüsü Al</button>
-          </div>
-          <p id="control-lock-note" class="muted" style="margin: 10px 0 0; font-size: 0.78rem;"></p>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">PC Ekranına Uyarı / Mesaj Gönder</h2>
-          </div>
-          <div class="row" style="margin-bottom: 8px;">
-            <input id="alert-title" class="input" type="text" placeholder="Başlık (Örn: Telefon Mesajı)" />
-            <select id="alert-level" class="select select-auto">
-              <option value="info">ℹ️ Bilgi</option>
-              <option value="warning">⚠️ Uyarı</option>
-              <option value="error">🚨 Hata</option>
-            </select>
-          </div>
-          <textarea id="alert-message" class="textarea" rows="2" placeholder="PC ekranında çıkacak mesajı yazın..."></textarea>
-          <div class="row" style="margin-top: 8px;">
-            <select id="alert-mode" class="select select-sm">
-              <option value="popup">Ekran Ortası Pencere</option>
-              <option value="toast">Sağ Alt Bildirim</option>
-              <option value="both">İkisi Birden</option>
-            </select>
-            <button id="alert-send-btn" class="btn btn-primary btn-sm">📢 Gönder</button>
-          </div>
-          <div class="alert-checks">
-            <label class="muted row" style="gap:5px; cursor:pointer;"><input id="alert-beep" type="checkbox" checked /> Uyarı Sesi</label>
-            <label class="muted row" style="gap:5px; cursor:pointer;"><input id="alert-speak" type="checkbox" /> Sesli Oku</label>
-          </div>
-          <div class="btn-grid-4-wrap" style="margin-top: 10px;">
-            <button class="btn btn-sm" data-quick-alert="Geliyorum, 2 dakika!">Geliyorum</button>
-            <button class="btn btn-sm" data-quick-alert="Mola zamanı! ☕">Mola ☕</button>
-            <button class="btn btn-sm" data-quick-alert="Toplantı başlıyor!">Toplantı</button>
-            <button class="btn btn-sm" data-quick-alert="Bilgisayar birazdan kapanacak.">Kapanıyor</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">🌍 Uzaktan Erişim (Farklı İnternet)</h2>
-            <span id="remote-status-badge" class="muted">Kontrol ediliyor</span>
-          </div>
-          <div id="remote-url-box" class="remote-url-box">Bağlantı adresi hazırlanıyor...</div>
-          <div class="btn-grid" style="margin-bottom: 8px;">
-            <button id="remote-copy-link-btn" class="btn btn-primary btn-sm">🔗 Farklı Ağ Linki Kopyala</button>
-            <button id="remote-restart-btn" class="btn btn-sm">🔄 Tüneli Yenile</button>
-            <button id="remote-switch-btn" class="btn btn-sm">🔀 Tünel Değiştir</button>
-            <button id="remote-toggle-btn" class="btn btn-sm">⏸️ Uzaktan Erişimi Kapat</button>
-          </div>
-          <button id="relay-config-toggle" class="btn btn-sm btn-full" type="button">☁️ Kalıcı Render Sunucu Ayarı</button>
-          <div id="relay-config-panel" class="relay-drawer hidden">
-            <input id="relay-url-input" class="input" type="url" placeholder="Render URL (https://xxx.onrender.com)" />
-            <input id="relay-secret-input" class="input" type="password" placeholder="RELAY_SECRET anahtarı" />
-            <div class="row">
-              <button id="relay-save-btn" class="btn btn-primary btn-sm" style="flex:1;" type="button">☁️ Kaydet ve Bağlan</button>
-            </div>
-          </div>
-          <p id="remote-help-note" class="muted" style="margin: 10px 0 0; font-size: 0.78rem;">
-            Telefon mobil veride (4G/5G) veya başka bir Wi-Fi ağındayken de bu adres üzerinden PC'nize bağlanabilirsiniz.
-          </p>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">Kayıtlı Bilgisayar</h2>
-            <span id="saved-pc-badge" class="muted">Kontrol ediliyor</span>
-          </div>
-          <div id="saved-pc-info" class="muted" style="margin-bottom: 10px;"></div>
-          <div class="btn-grid">
-            <button id="copy-pair-link-btn" class="btn btn-sm">🔗 Kalıcı Link Kopyala</button>
-            <button id="forget-pc-btn" class="btn btn-danger btn-sm">🗑️ Bu PC'yi Unut</button>
-          </div>
-          <p class="muted" style="margin: 10px 0 0; font-size: 0.78rem;">
-            İpucu: Telefon tarayıcısından <b>"Ana Ekrana Ekle"</b> dersen uygulama simgesi olarak kalır ve her açışta PIN sormadan doğrudan canlı ekrana bağlanır.
-          </p>
-        </div>
-      </section>
-
-      <!-- Tab 2: Screen & Input -->
+      <!-- Tab 1: Canlı Ekran & Girdi (Varsayılan Aktif) -->
       <section id="tab-screen" class="tab-panel active">
-        <div class="card screen-card-compact">
-          <div class="screen-hero-bar">
-            <div class="screen-hero-left">
-              <h2 class="card-title">Canlı Ekran</h2>
-              <span id="live-fps-badge" class="live-badge">20 FPS</span>
-            </div>
-            <div class="row">
-              <button id="stream-toggle" class="btn btn-danger btn-sm">⏸️ Durdur</button>
-              <button id="fullscreen-btn" class="btn btn-sm btn-icon" title="Tam Ekran">⛶</button>
-              <button id="screen-settings-toggle" class="btn btn-sm btn-icon" title="Ekran Ayarları">⚙️</button>
-            </div>
-          </div>
-
-          <div id="screen-settings-panel" class="live-drawer hidden">
-            <div class="row">
-              <select id="monitor-select" class="select select-sm"></select>
-              <select id="fps-select" class="select select-sm select-auto">
-                <option value="5">5 FPS</option>
-                <option value="10">10 FPS</option>
-                <option value="15">15 FPS</option>
-                <option value="20" selected>20 FPS</option>
-                <option value="25">25 FPS</option>
-                <option value="30">30 FPS</option>
-              </select>
-            </div>
-            <div class="row">
-              <span class="muted" style="font-size:0.78rem; white-space:nowrap;">Kalite</span>
-              <select id="quality-select" class="select select-sm">
-                <option value="ultra">⚡ Ultra Akıcı (720p)</option>
-                <option value="mobile">Mobil Veri (Hızlı)</option>
-                <option value="balanced" selected>Dengeli</option>
-                <option value="high">Yüksek</option>
-              </select>
-            </div>
-          </div>
-
-          <div id="screen-box" class="screen-box">
-            <canvas id="screen-canvas" class="hidden"></canvas>
-            <img id="screen-img" class="hidden" alt="PC Ekranı" />
-            <button id="fs-fab" class="fs-fab hidden" title="Kontrol Menüsü">⋮</button>
-            <div id="fs-toolbar" class="fs-toolbar hidden">
-              <button id="fs-mode-left" class="fs-btn active">Sol Tık</button>
-              <button id="fs-mode-double" class="fs-btn">Çift</button>
-              <button id="fs-mode-right" class="fs-btn">Sağ Tık</button>
-              <button id="fs-zoom-out" class="fs-btn" type="button">🔍-</button>
-              <button id="fs-zoom-in" class="fs-btn" type="button">🔍+</button>
-              <button id="fs-follow-btn" class="fs-btn active" type="button">🎯</button>
-              <button id="fs-kbd-toggle" class="fs-btn">⌨️ Klavye</button>
-              <button id="fs-exit-btn" class="fs-btn fs-btn-danger">✕ Çık</button>
-            </div>
-            <div id="fs-kbd-bar" class="fs-kbd-bar hidden">
+        <div class="cockpit-screen-grid">
+          <!-- Sol / Üst: Canlı Masaüstü Viewport -->
+          <div class="card screen-stage-card">
+            <div class="screen-hero-bar">
+              <div class="screen-hero-left">
+                <span class="card-title">Canlı Masaüstü</span>
+                <span id="live-fps-badge" class="live-badge">CANLI</span>
+              </div>
               <div class="row">
-                <input id="fs-type-input" class="input" type="text" placeholder="PC'ye yaz..." style="padding: 8px 10px;" />
-                <button id="fs-type-send" class="btn btn-primary btn-sm">Gönder</button>
-              </div>
-              <div class="btn-grid-4">
-                <button class="btn btn-sm" data-combo="enter">Enter</button>
-                <button class="btn btn-sm" data-combo="backspace">Sil</button>
-                <button class="btn btn-sm" data-combo="esc">Esc</button>
-                <button class="btn btn-sm" data-combo="alt+tab">Alt+Tab</button>
+                <button id="screen-mic-btn" class="btn btn-sm" type="button" title="PC Mikrofonunu Dinle">🎙️ Dinle</button>
+                <button id="stream-toggle" class="btn btn-danger btn-sm" type="button">⏸️ Durdur</button>
+                <button id="fullscreen-btn" class="btn btn-primary btn-sm" type="button">⛶ Tam Ekran</button>
+                <button id="screen-settings-toggle" class="btn btn-sm btn-icon" type="button" title="Yayın Kalitesi ve Ayarlar">⚙️</button>
               </div>
             </div>
-            <div id="screen-placeholder" class="muted" style="padding: 24px; text-align: center;">
-              Canlı ekran bağlantısı kuruluyor...
-            </div>
-          </div>
-          <div class="zoom-bar" role="group" aria-label="Yakınlaştırma">
-            <button class="zoom-btn active" data-zoom="1" type="button">1x</button>
-            <button class="zoom-btn" data-zoom="1.8" type="button">1.8x</button>
-            <button class="zoom-btn" data-zoom="2.5" type="button">2.5x</button>
-            <button class="zoom-btn" data-zoom="3.5" type="button">3.5x</button>
-            <button id="follow-cursor-btn" class="zoom-btn active" type="button" title="İmleci otomatik takip et">🎯 Takip</button>
-          </div>
-          <p class="muted" style="margin: 6px 0 0; font-size: 0.72rem; text-align: center;">
-            Dokun: tıkla • Basılı tut: sağ tık • Çimdik: yakınlaştır • Yakınken sürükle: gez
-          </p>
-        </div>
 
-        <div class="card screen-card-compact">
-          <div class="segmented" role="tablist">
-            <button class="seg-btn active" data-live-panel="live-panel-pad" type="button">🖱️ Fare</button>
-            <button class="seg-btn" data-live-panel="live-panel-kbd" type="button">⌨️ Klavye</button>
-            <button class="seg-btn" data-live-panel="live-panel-quick" type="button">🎛️ Hızlı</button>
-          </div>
-
-          <div id="live-panel-pad" class="live-subpanel active">
-            <div class="pad-header-row">
-              <div class="row" style="gap:6px;">
-                <span class="muted" style="font-size:0.78rem;">İmleç</span>
-                <button id="pad-voice-btn" class="btn btn-sm" type="button" style="padding:4px 8px; font-size:0.72rem;" title="Sesli Komut">🎙️ Ses</button>
+            <div id="screen-settings-panel" class="live-drawer hidden">
+              <div class="row">
+                <select id="monitor-select" class="select select-sm"></select>
+                <select id="fps-select" class="select select-sm select-auto">
+                  <option value="2">2 FPS</option>
+                  <option value="5">5 FPS</option>
+                  <option value="10">10 FPS</option>
+                  <option value="18">18 FPS</option>
+                  <option value="24" selected>24 FPS</option>
+                  <option value="30">30 FPS</option>
+                  <option value="45">45 FPS</option>
+                  <option value="60">60 FPS</option>
+                </select>
+                <select id="quality-select" class="select select-sm select-auto">
+                  <option value="fast">Hızlı</option>
+                  <option value="balanced" selected>Dengeli</option>
+                  <option value="hd">HD</option>
+                  <option value="ultra">Ultra</option>
+                </select>
               </div>
-              <div class="segmented segmented-sm">
-                <button class="seg-btn" data-sens="1.6" type="button">Hassas</button>
-                <button class="seg-btn active" data-sens="2.6" type="button">Normal</button>
-                <button class="seg-btn" data-sens="4.0" type="button">Hızlı</button>
+              <div class="row">
+                <select id="tap-mode-select" class="select select-sm">
+                  <option value="left">Ekrana Dokun: Sol Tık</option>
+                  <option value="double">Ekrana Dokun: Çift Tık</option>
+                  <option value="right">Ekrana Dokun: Sağ Tık</option>
+                </select>
+                <button id="single-shot-btn" class="btn btn-sm" type="button">📸 Kare</button>
+                <button id="download-shot-btn" class="btn btn-sm" type="button">💾 İndir</button>
               </div>
             </div>
-            <div id="touchpad" class="touchpad">
-              Parmağını kaydır • Dokun: sol tık • 2 parmak: kaydır
-            </div>
-            <div class="btn-grid-4 touchpad-btns">
-              <button class="btn btn-sm" data-click="left">Sol Tık</button>
-              <button class="btn btn-sm" data-click="right">Sağ Tık</button>
-              <button class="btn btn-sm" data-scroll="240">▲ Yukarı</button>
-              <button class="btn btn-sm" data-scroll="-240">▼ Aşağı</button>
-            </div>
-          </div>
 
-          <div id="live-panel-kbd" class="live-subpanel">
-            <div class="row">
-              <input id="type-input" class="input" type="text" placeholder="PC'ye yazılacak metin (Türkçe destekli)..." />
-              <button id="type-send-btn" class="btn btn-primary">Gönder</button>
+            <div id="screen-box" class="screen-box">
+              <img id="screen-img" class="hidden" alt="PC Ekranı" />
+              <canvas id="screen-canvas" class="hidden"></canvas>
+              <div id="screen-placeholder" class="muted">Canlı masaüstü akışı hazırlanıyor...</div>
+              <span id="screen-roi-tag" class="roi-badge hidden">1x</span>
+
+              <button id="fs-fab" class="fs-fab hidden" type="button" title="Kontrol Menüsü">🎛️</button>
+              <div id="fs-toolbar" class="fs-toolbar hidden">
+                <button id="fs-mode-left" class="fs-btn active" type="button">Sol</button>
+                <button id="fs-mode-double" class="fs-btn" type="button">Çift</button>
+                <button id="fs-mode-right" class="fs-btn" type="button">Sağ</button>
+                <button id="fs-kbd-toggle" class="fs-btn" type="button">⌨️</button>
+                <button id="fs-exit-btn" class="fs-btn fs-btn-danger" type="button">✕ Çık</button>
+              </div>
+              <div id="fs-kbd-bar" class="fs-kbd-bar hidden">
+                <div class="row">
+                  <input id="fs-type-input" class="input" type="text" placeholder="Tam ekranda PC'ye yaz..." />
+                  <button id="fs-type-send" class="btn btn-primary btn-sm" type="button">Yaz</button>
+                </div>
+                <div class="row">
+                  <button class="btn btn-sm" data-key="enter" type="button">Enter</button>
+                  <button class="btn btn-sm" data-key="backspace" type="button">Sil</button>
+                  <button class="btn btn-sm" data-key="esc" type="button">Esc</button>
+                  <button class="btn btn-sm" data-key="space" type="button">Boşluk</button>
+                </div>
+              </div>
             </div>
-            <div class="btn-grid-4 kbd-grid">
-              <button class="btn btn-sm" data-combo="enter">Enter</button>
-              <button class="btn btn-sm" data-combo="backspace">Sil</button>
-              <button class="btn btn-sm" data-combo="esc">Esc</button>
-              <button class="btn btn-sm" data-combo="tab">Tab</button>
-              <button class="btn btn-sm" data-combo="win">Win</button>
-              <button class="btn btn-sm" data-combo="alt+tab">Alt+Tab</button>
-              <button class="btn btn-sm" data-combo="ctrl+c">Ctrl+C</button>
-              <button class="btn btn-sm" data-combo="ctrl+v">Ctrl+V</button>
-              <button class="btn btn-sm" data-combo="ctrl+z">Ctrl+Z</button>
-              <button class="btn btn-sm" data-combo="win+d">Masaüstü</button>
-              <button class="btn btn-sm" data-combo="f5">F5</button>
-              <button class="btn btn-sm" data-combo="space">Boşluk</button>
-              <button class="btn btn-sm" data-combo="left">◀</button>
-              <button class="btn btn-sm" data-combo="up">▲</button>
-              <button class="btn btn-sm" data-combo="down">▼</button>
-              <button class="btn btn-sm" data-combo="right">▶</button>
+
+            <div class="zoom-bar">
+              <button class="zoom-btn active" data-zoom="1" type="button">1x</button>
+              <button class="zoom-btn" data-zoom="1.5" type="button">1.5x</button>
+              <button class="zoom-btn" data-zoom="2" type="button">2x</button>
+              <button class="zoom-btn" data-zoom="3" type="button">3x</button>
+              <button id="follow-cursor-btn" class="zoom-btn active" type="button" title="İmleci otomatik takip et">🎯 Takip</button>
             </div>
           </div>
 
-          <div id="live-panel-quick" class="live-subpanel">
-            <div class="row">
-              <span class="muted" style="font-size:0.8rem; white-space:nowrap;">Dokunuş</span>
-              <select id="tap-mode-select" class="select select-sm">
-                <option value="left">Sol Tık</option>
-                <option value="double">Çift Tık</option>
-                <option value="right">Sağ Tık</option>
-              </select>
+          <!-- Sağ / Alt: Bütünleşik Girdi & Hızlı Aksiyon Paneli -->
+          <div class="card input-dock-card">
+            <div class="segmented segmented-3">
+              <button class="seg-btn active" data-live-panel="live-panel-pad" type="button">👆 Touchpad</button>
+              <button class="seg-btn" data-live-panel="live-panel-kbd" type="button">⌨️ Klavye</button>
+              <button class="seg-btn" data-live-panel="live-panel-quick" type="button">⚡ Kilit & Hızlı</button>
             </div>
-            <div class="btn-grid">
-              <button id="screen-lock-btn" class="btn btn-sm">🔓 Kontrol Açık</button>
-              <button id="screen-mic-btn" class="btn btn-sm">🎙️ Dinle</button>
-              <button id="single-shot-btn" class="btn btn-sm">↻ Görüntüyü Yenile</button>
-              <button id="download-shot-btn" class="btn btn-sm">📸 Ekran Kaydet</button>
-              <button id="live-voice-btn" class="btn btn-primary btn-sm btn-full" type="button">🎙️ Sesli Komut Ver</button>
+
+            <div id="live-panel-pad" class="live-subpanel active">
+              <div class="pad-header-row">
+                <span class="muted small">Hassasiyet</span>
+                <div class="segmented segmented-sm">
+                  <button class="seg-btn" data-sens="1.5" type="button">Yavaş</button>
+                  <button class="seg-btn active" data-sens="2.6" type="button">Normal</button>
+                  <button class="seg-btn" data-sens="4.2" type="button">Hızlı</button>
+                </div>
+              </div>
+              <div id="touchpad" class="touchpad">
+                <div class="pad-title">Çoklu Dokunmatik Yüzey</div>
+                <div class="muted small">1 parmak: imleç • Dokun: sol tık • 2 parmak: kaydır & sağ tık</div>
+              </div>
+              <div class="touchpad-btns">
+                <button class="btn" data-click="left" type="button">Sol Tık</button>
+                <button class="btn" data-click="middle" type="button">Orta Tık</button>
+                <button class="btn" data-click="right" type="button">Sağ Tık</button>
+                <button id="pad-voice-btn" class="btn btn-primary" type="button">🎙️ Sesle</button>
+              </div>
+            </div>
+
+            <div id="live-panel-kbd" class="live-subpanel">
+              <div class="row">
+                <input id="type-input" class="input" type="text" placeholder="PC'ye metin gönder..." />
+                <button id="type-send-btn" class="btn btn-primary" type="button">Gönder</button>
+                <button id="live-voice-btn" class="btn" type="button" title="Sesli Yazdır">🎙️</button>
+              </div>
+              <div class="kbd-grid">
+                <button class="btn" data-key="enter" type="button">Enter</button>
+                <button class="btn" data-key="backspace" type="button">Backspace</button>
+                <button class="btn" data-key="esc" type="button">Esc</button>
+                <button class="btn" data-key="tab" type="button">Tab</button>
+                <button class="btn" data-key="space" type="button">Boşluk</button>
+                <button class="btn" data-key="win" type="button">Win</button>
+                <button class="btn" data-combo="ctrl+c" type="button">Kopyala</button>
+                <button class="btn" data-combo="ctrl+v" type="button">Yapıştır</button>
+                <button class="btn" data-combo="alt+tab" type="button">Alt+Tab</button>
+                <button class="btn" data-combo="ctrl+z" type="button">Geri Al</button>
+                <button class="btn" data-combo="alt+f4" type="button">Alt+F4</button>
+                <button class="btn" data-combo="ctrl+w" type="button">Sekme Kapat</button>
+              </div>
+              <div class="kbd-arrows">
+                <button class="btn" data-key="up" type="button">▲</button>
+                <button class="btn" data-key="down" type="button">▼</button>
+                <button class="btn" data-key="left" type="button">◀</button>
+                <button class="btn" data-key="right" type="button">▶</button>
+                <button class="btn" data-scroll="360" type="button">Yukarı</button>
+                <button class="btn" data-scroll="-360" type="button">Aşağı</button>
+              </div>
+            </div>
+
+            <div id="live-panel-quick" class="live-subpanel">
+              <div class="quick-grid">
+                <button id="btn-quick-shot" class="btn" type="button">📸 Ekran Görüntüsü</button>
+                <button id="btn-quick-mute" class="btn" type="button">🔇 Sesi Aç / Kapat</button>
+                <button id="btn-screen-off" class="btn" type="button">🌙 Ekranı Kapat</button>
+                <button class="btn" data-power="lock" type="button">🔒 PC Kilitle</button>
+                <button class="btn" data-combo="win+d" type="button">🖥️ Masaüstü</button>
+                <button id="btn-remote-lock" class="btn" type="button">🛡️ Kontrolü Kapat</button>
+                <button id="btn-pc-input-lock" class="btn btn-full" type="button">⌨️ PC Fare/Klavye Kilitle</button>
+              </div>
+              <p id="control-lock-note" class="muted small"></p>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Tab 2: PhoneBox Deck -->
+      <!-- Tab 2: PhoneBox Kokpiti (Tüm 37 Eklenti Doğrudan Entegre — Şablon Yok) -->
       <section id="tab-deck" class="tab-panel">
-        <div class="deck-toolbar card">
-          <div class="deck-toolbar-top">
+        <div class="card deck-command-bar">
+          <div class="deck-bar-header">
+            <div class="deck-bar-title">
+              <span class="pb-badge-dot"></span>
+              <div>
+                <h2 class="deck-heading">PhoneBox Kokpiti</h2>
+                <span id="deck-plugin-count" class="muted small">37 Eklenti Entegre</span>
+              </div>
+            </div>
+            <div class="deck-toolbar-actions">
+              <button id="deck-all-btn" class="btn btn-sm" type="button" title="Tüm 37 Eklentiyi Tek Ekranda Gör">🧩 Tümü (37)</button>
+              <button id="deck-edit-btn" class="btn btn-sm" type="button">✏️ Düzenle</button>
+              <button id="deck-integrations-btn" class="btn btn-sm" type="button">⚙️ Bağlantılar</button>
+              <button id="deck-fs-btn" class="btn btn-primary btn-sm" type="button">⛶ Desk</button>
+            </div>
+          </div>
+
+          <div class="deck-nav-strip">
             <div id="deck-page-tabs" class="deck-page-tabs"></div>
-            <button id="deck-page-add-btn" class="btn btn-sm" type="button" title="Yeni Sayfa">+ Sayfa</button>
+            <button id="deck-page-add-btn" class="btn btn-sm" type="button" title="Yeni Sayfa Ekle">+ Sayfa</button>
           </div>
-          <div class="deck-toolbar-actions">
-            <button id="deck-edit-btn" class="btn btn-sm" type="button">✏️ Düzenle</button>
-            <button id="deck-templates-btn" class="btn btn-sm" type="button">📋 Şablon</button>
-            <button id="deck-integrations-btn" class="btn btn-sm" type="button">⚙️ Ayarlar</button>
-            <button id="deck-fs-btn" class="btn btn-primary btn-sm" type="button">⛶ Desk</button>
+
+          <div id="deck-cat-bar" class="deck-cat-bar hidden">
+            <button class="cat-chip active" data-deck-cat="all" type="button">Tümü (37)</button>
+            <button class="cat-chip" data-deck-cat="Saat & Hava" type="button">🕒 Saat & Hava (8)</button>
+            <button class="cat-chip" data-deck-cat="Sistem" type="button">💻 Sistem (8)</button>
+            <button class="cat-chip" data-deck-cat="AI & Üretkenlik" type="button">🤖 AI & Odak (11)</button>
+            <button class="cat-chip" data-deck-cat="Ses & Yayın" type="button">🎛️ Ses & Yayın (10)</button>
           </div>
+
           <div id="deck-edit-bar" class="deck-edit-bar hidden">
-            <button id="deck-widget-add-btn" class="btn btn-primary btn-sm" type="button">+ Widget Ekle</button>
+            <button id="deck-widget-add-btn" class="btn btn-primary btn-sm" type="button">+ Eklenti Ekle</button>
             <button id="deck-page-rename-btn" class="btn btn-sm" type="button">Sayfa Adı</button>
             <button id="deck-page-del-btn" class="btn btn-danger btn-sm" type="button">Sayfayı Sil</button>
             <button id="deck-edit-done-btn" class="btn btn-sm" type="button">✓ Bitti</button>
           </div>
         </div>
+
         <div id="deck-grid" class="deck-grid"></div>
+
         <div class="deck-dots-bar">
           <div id="deck-page-dots" class="deck-page-dots"></div>
-          <button id="deck-overview-btn" class="btn btn-sm" type="button" title="Tüm Sayfalar">🗂️ Tümü</button>
+          <button id="deck-overview-btn" class="btn btn-sm" type="button" title="Sayfalar Genel Bakışı">🗂️ Sayfalar</button>
         </div>
       </section>
 
-      <!-- Tab 3: Media & Power -->
+      <!-- Tab 3: Medya, Ses Mikseri & Güç -->
       <section id="tab-media" class="tab-panel">
-        <div class="segmented">
-          <button class="seg-btn active" data-media-panel="media-panel-remote" type="button">🎵 Kumanda</button>
-          <button class="seg-btn" data-media-panel="media-panel-audio" type="button">🎙️ Ses & Dinle</button>
-          <button class="seg-btn" data-media-panel="media-panel-power" type="button">⏻ Güç & WoL</button>
+        <div class="segmented segmented-3">
+          <button class="seg-btn active" data-media-panel="media-panel-remote" type="button">🎬 Oynat & YouTube</button>
+          <button class="seg-btn" data-media-panel="media-panel-audio" type="button">🔊 Ses & Mik</button>
+          <button class="seg-btn" data-media-panel="media-panel-power" type="button">⚡ Güç & WoL</button>
         </div>
 
         <div id="media-panel-remote" class="sub-panel active">
-          <div id="now-playing-card" class="card">
-            <div class="card-header" style="margin-bottom:8px;">
-              <h2 class="card-title">🎶 Şu An Çalan</h2>
-              <span id="np-status-badge" class="muted">Bekleniyor</span>
-            </div>
-            <div class="now-playing-bar">
-              <div class="now-playing-info">
-                <div id="np-title" class="now-playing-title">Aktif medya algılanmadı</div>
-                <div id="np-artist" class="muted" style="font-size:0.78rem;">PC'de Spotify, YouTube veya tarayıcı medyası açın</div>
+          <div class="bento-2">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">▶️ Şu An Çalıyor</span>
+                <div class="row">
+                  <span id="np-status-badge" class="badge">Hazır</span>
+                  <button id="np-refresh-btn" class="btn btn-sm btn-icon" type="button" title="Yenile">↻</button>
+                </div>
               </div>
-              <button id="np-refresh-btn" class="btn btn-sm btn-icon" type="button" title="Yenile">↻</button>
+              <div class="now-playing-bar np-hero">
+                <div id="np-title" class="np-title">Medya bekleniyor...</div>
+                <div id="np-artist" class="muted small">-</div>
+              </div>
+              <div class="btn-grid-4" style="margin-top: 10px;">
+                <button class="btn" data-media="prev" type="button">⏮️ Önceki</button>
+                <button class="btn btn-primary" data-media="play_pause" type="button">⏯️ Oynat</button>
+                <button class="btn" data-media="next" type="button">⏭️ Sonraki</button>
+                <button class="btn" data-media="stop" type="button">⏹️ Durdur</button>
+              </div>
+              <div class="btn-grid-4" style="margin-top: 8px;">
+                <button class="btn btn-sm" data-media="vol_down" type="button">🔉 Ses -</button>
+                <button class="btn btn-sm" data-media="mute" type="button">🔇 Sessiz</button>
+                <button class="btn btn-sm" data-media="vol_up" type="button">🔊 Ses +</button>
+                <button id="panic-mute-btn" class="btn btn-danger btn-sm" type="button">🚨 Acil Sessiz</button>
+              </div>
             </div>
-          </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Ses Seviyesi</h2>
-              <span id="vol-label" class="muted">--%</span>
-            </div>
-            <div class="row">
-              <button id="mute-btn" class="btn btn-sm">🔇 Sessiz</button>
-              <input id="vol-slider" class="slider" type="range" min="0" max="100" value="50" />
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Genel Medya Kumandası</h2>
-            </div>
-            <div class="media-grid">
-              <button class="btn" data-media="prev"><span class="btn-ico">⏮️</span><span>Önceki</span></button>
-              <button class="btn btn-primary" data-media="play_pause"><span class="btn-ico">⏯️</span><span>Oynat</span></button>
-              <button class="btn" data-media="next"><span class="btn-ico">⏭️</span><span>Sonraki</span></button>
-              <button class="btn" data-media="stop"><span class="btn-ico">⏹️</span><span>Durdur</span></button>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">YouTube & Video Kumandası</h2>
-            </div>
-            <p class="card-subtitle">Aktif pencereye kısayol tuşu gönderir</p>
-            <div class="row" style="margin-bottom: 10px;">
-              <input id="yt-search-input" class="input" type="text" placeholder="YouTube'da ara ve PC'de aç..." />
-              <button id="yt-search-btn" class="btn btn-primary">Ara</button>
-            </div>
-            <div class="btn-grid-4-wrap" style="margin-bottom: 10px;">
-              <button class="btn btn-sm" data-launch-app="youtube">▶️ YouTube</button>
-              <button class="btn btn-sm" data-launch-app="spotify">🎵 Spotify</button>
-              <button class="btn btn-sm" data-launch-app="netflix">🎬 Netflix</button>
-              <button class="btn btn-sm" data-launch-app="twitch">🟣 Twitch</button>
-            </div>
-            <div class="btn-grid-3" style="margin-bottom: 8px;">
-              <button class="btn btn-sm" data-combo="j">⏪ -10 sn</button>
-              <button class="btn btn-primary btn-sm" data-combo="k">⏯️ Duraklat/Aç</button>
-              <button class="btn btn-sm" data-combo="l">⏩ +10 sn</button>
-              <button class="btn btn-sm" data-combo="f">⛶ Tam Ekran</button>
-              <button class="btn btn-sm" data-combo="m">🔇 Video Sesi</button>
-              <button class="btn btn-sm" data-combo="c">💬 Altyazı</button>
-              <button class="btn btn-sm" data-combo="shift+p">⏮️ Önceki Vid</button>
-              <button class="btn btn-sm" data-combo="0">↺ Başa Sar</button>
-              <button class="btn btn-sm" data-combo="shift+n">⏭️ Sonraki Vid</button>
-            </div>
-            <div class="btn-grid-4-wrap">
-              <button class="btn btn-sm" data-combo="ctrl+t">+ Sekme</button>
-              <button class="btn btn-sm" data-combo="ctrl+w">Sekme Kapat</button>
-              <button class="btn btn-sm" data-combo="ctrl+tab">Sekme Değiş</button>
-              <button class="btn btn-danger btn-sm" data-combo="alt+f4">Pencere Kapat</button>
+            <div class="card">
+              <div class="card-title" style="margin-bottom: 10px;">📺 YouTube TV / PC'de Aç</div>
+              <div class="row">
+                <input id="yt-search-input" class="input" type="text" placeholder="Video adı veya YouTube bağlantısı..." />
+                <button id="yt-search-btn" class="btn btn-primary" type="button">Aç</button>
+              </div>
+              <div class="chips-wrap" style="margin-top: 10px;">
+                <button class="chip" data-launch-app="youtube" type="button">📺 YouTube</button>
+                <button class="chip" data-launch-app="spotify" type="button">🎵 Spotify</button>
+                <button class="chip" data-launch-app="chrome" type="button">🌐 Chrome</button>
+              </div>
             </div>
           </div>
         </div>
 
         <div id="media-panel-audio" class="sub-panel">
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">🚨 Acil Sessiz & Mikrofon</h2>
-              <span id="mic-hw-badge" class="muted">Kontrol ediliyor</span>
+          <div class="bento-2">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">🔊 Ana Ses & PC Mikrofonu</span>
+                <span id="vol-label" class="badge">0%</span>
+              </div>
+              <div class="row">
+                <input id="vol-slider" type="range" min="0" max="100" value="50" class="slider" />
+                <button id="mute-btn" class="btn" type="button">🔇 Sessiz</button>
+              </div>
+              <div class="row" style="margin-top: 10px; justify-content: space-between;">
+                <span id="mic-hw-badge" class="badge">Mikrofon kontrol ediliyor...</span>
+                <button id="hw-mic-mute-btn" class="btn btn-sm" type="button">🔇 Mikrofonu Sustur</button>
+              </div>
             </div>
-            <div class="btn-grid">
-              <button id="panic-mute-btn" class="btn btn-danger" type="button">🚨 Acil Sessiz</button>
-              <button id="hw-mic-mute-btn" class="btn" type="button">🎙️ Mikrofonu Sustur</button>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">🎙️ PC Mikrofonunu Canlı Dinle</span>
+                <span id="mic-status" class="badge">Kapalı</span>
+              </div>
+              <div class="row">
+                <select id="mic-select" class="select select-sm"></select>
+                <button id="mic-toggle-btn" class="btn btn-primary" type="button">🎙️ Dinle</button>
+              </div>
+              <div class="row" style="margin-top: 10px;">
+                <span class="muted small" style="min-width: 78px;">Ses Kazancı</span>
+                <input id="mic-gain-slider" type="range" min="1" max="6" step="0.5" value="2" class="slider" />
+                <span id="mic-gain-label" class="badge" style="min-width: 46px; text-align: center;">2x</span>
+              </div>
+              <div class="progress-bar" style="margin-top: 8px;"><span id="mic-vu-bar" style="width: 0%"></span></div>
+              <p class="muted small" style="margin-top: 6px;">PC mikrofonunu düşük gecikmeyle telefondan dinleyin.</p>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">🎚️ Uygulama Bazlı Ses Mikseri</h2>
-              <button id="mixer-refresh-btn" class="btn btn-sm" type="button">Yenile</button>
+              <span class="card-title">🎚️ Uygulama Bazlı Ses Mikseri</span>
+              <button id="mixer-refresh-btn" class="btn btn-sm" type="button">↻ Yenile</button>
             </div>
-            <div id="app-mixer-list" class="list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">PC Mikrofonunu Canlı Dinle</h2>
-              <span id="mic-status" class="muted">Kapalı</span>
-            </div>
-            <div class="row" style="margin-bottom: 10px;">
-              <select id="mic-select" class="select"></select>
-              <button id="mic-toggle-btn" class="btn btn-primary btn-sm">🎙️ Dinle</button>
-            </div>
-            <div class="row" style="margin-bottom: 8px;">
-              <span class="muted" style="white-space: nowrap;">Ses Gücü (<span id="mic-gain-label">1.5x</span>)</span>
-              <input id="mic-gain-slider" class="slider" type="range" min="1" max="4" step="0.5" value="1.5" />
-            </div>
-            <div class="progress-track"><div id="mic-vu-bar" class="progress-fill" style="width: 0%"></div></div>
-          </div>
-
-          <div id="brightness-card" class="card hidden">
-            <div class="card-header">
-              <h2 class="card-title">Ekran Parlaklığı</h2>
-              <span id="brightness-label" class="muted">--%</span>
-            </div>
-            <input id="brightness-slider" class="slider" type="range" min="0" max="100" value="80" />
+            <div id="app-mixer-list" class="audio-mixer-list"></div>
           </div>
         </div>
 
         <div id="media-panel-power" class="sub-panel">
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Güç & Ekran Yönetimi</h2>
+          <div class="bento-2">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">☀️ Ekran Parlaklığı & Güç Planları</span>
+                <button id="power-plan-refresh-btn" class="btn btn-sm btn-icon" type="button" title="Planları Yenile">↻</button>
+              </div>
+              <div id="brightness-card" class="row hidden" style="margin-bottom: 10px;">
+                <input id="brightness-slider" type="range" min="0" max="100" value="80" class="slider" />
+                <span id="brightness-label" class="badge">-</span>
+              </div>
+              <div id="power-plans-list" class="list" style="max-height: 150px; margin-bottom: 12px;"></div>
+              <div class="power-grid">
+                <button class="btn" data-power="lock" type="button">🔒 Kilitle</button>
+                <button class="btn" data-power="sleep" data-confirm="Bilgisayar uyku moduna alınsın mı?" type="button">😴 Uyut</button>
+                <button class="btn btn-danger" data-power="restart" data-confirm="Bilgisayar yeniden başlatılsın mı?" type="button">🔄 Yeniden Başlat</button>
+                <button class="btn btn-danger" data-power="shutdown" data-confirm="Bilgisayar kapatılsın mı?" type="button">⏻ Kapat</button>
+                <button class="btn btn-full" data-power="cancel" type="button">✖ Planlanan Kapatmayı İptal Et</button>
+              </div>
             </div>
-            <div class="btn-grid">
-              <button class="btn" data-power="monitor_off">🌑 Ekranı Kapat</button>
-              <button class="btn" data-power="monitor_on">☀️ Ekranı Aç</button>
-              <button class="btn" data-power="lock">🔒 Kilitle</button>
-              <button class="btn btn-warn" data-power="sleep" data-confirm="Bilgisayar uyku moduna alınsın mı?">🌙 Uyku Modu</button>
-              <button class="btn btn-warn" data-power="restart" data-confirm="Bilgisayar yeniden başlatılsın mı?">🔄 Yeniden Başlat</button>
-              <button class="btn btn-danger" data-power="shutdown" data-confirm="Bilgisayar kapatılsın mı?">⏻ Hemen Kapat</button>
-            </div>
-            <button class="btn" data-power="cancel_shutdown" style="width:100%; margin-top:8px;">🛑 Planlı Kapatmayı İptal Et</button>
-            <p class="muted" style="margin: 12px 0 8px;">Zamanlayıcılı Kapatma:</p>
-            <div class="btn-grid-3">
-              <button class="btn btn-sm" data-power="shutdown" data-delay="900" data-confirm="Bilgisayar 15 dakika sonra kapatılsın mı?">15 dk</button>
-              <button class="btn btn-sm" data-power="shutdown" data-delay="1800" data-confirm="Bilgisayar 30 dakika sonra kapatılsın mı?">30 dk</button>
-              <button class="btn btn-sm" data-power="shutdown" data-delay="3600" data-confirm="Bilgisayar 60 dakika sonra kapatılsın mı?">60 dk</button>
+
+            <div class="card">
+              <div class="card-title" style="margin-bottom: 10px;">📢 PC'ye Sesli Uyarı / Bildirim Gönder</div>
+              <input id="alert-title" class="input" type="text" value="sqnova Bildirim" placeholder="Başlık" style="margin-bottom: 8px;" />
+              <textarea id="alert-message" class="textarea" rows="2" placeholder="Bilgisayar hoparlöründen okutulacak veya ekranda görünecek mesaj..."></textarea>
+              <div class="row" style="margin-top: 8px;">
+                <select id="alert-mode" class="select select-sm">
+                  <option value="both" selected>Toast + TTS / Ekran</option>
+                  <option value="toast">Yalnızca Bildirim</option>
+                  <option value="speak">Yalnızca Sesli Oku</option>
+                </select>
+                <select id="alert-level" class="select select-sm">
+                  <option value="info" selected>Bilgi</option>
+                  <option value="warning">Uyarı</option>
+                  <option value="error">Acil</option>
+                </select>
+              </div>
+              <div class="alert-checks">
+                <label class="checkbox-row"><input id="alert-speak" type="checkbox" checked /> Sesli oku (TTS)</label>
+                <label class="checkbox-row"><input id="alert-beep" type="checkbox" checked /> Bip sesi</label>
+                <button id="alert-send-btn" class="btn btn-primary btn-sm" type="button">Gönder</button>
+              </div>
+              <div class="chips-wrap" style="margin-top: 8px;">
+                <button class="chip" data-quick-alert="Telefon kontrolü aktif" type="button">Test Bildirimi</button>
+                <button class="chip" data-quick-alert="Yanına geliyorum" type="button">Yanına Geliyorum</button>
+              </div>
             </div>
           </div>
 
-          <div class="card">
+          <div id="wol-card" class="card">
             <div class="card-header">
-              <h2 class="card-title">⚡ Windows Güç Planı</h2>
-              <button id="power-plan-refresh-btn" class="btn btn-sm" type="button">Yenile</button>
+              <span class="card-title">🌐 Wake-on-LAN (Ağ Adaptörleri)</span>
+              <span id="wol-fast-startup" class="badge">Kontrol ediliyor</span>
             </div>
-            <div id="power-plans-list" class="list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Kapalı PC'yi Açma (Wake-on-LAN)</h2>
-              <span id="wol-fast-startup" class="muted">Kontrol ediliyor</span>
-            </div>
-            <p class="muted" style="margin:0 0 10px;">
-              PC tamamen kapalıyken ağdaki bir Wake-on-LAN (WoL) uygulaması veya akıllı priz ile açılabilir. Bu PC'nin MAC adresleri:
-            </p>
-            <div id="wol-adapters" class="list"></div>
+            <div id="wol-adapters" class="wol-adapters"></div>
           </div>
         </div>
       </section>
 
-      <!-- Tab 4: Files & Clipboard -->
+      <!-- Tab 4: Dosyalar & Ortak Pano -->
       <section id="tab-files" class="tab-panel">
         <div class="segmented segmented-2">
           <button class="seg-btn active" data-files-panel="files-panel-mgr" type="button">📁 Dosya Yöneticisi</button>
-          <button class="seg-btn" data-files-panel="files-panel-clip" type="button">📋 Pano</button>
+          <button class="seg-btn" data-files-panel="files-panel-clip" type="button">📋 Ortak Pano</button>
         </div>
 
         <div id="files-panel-mgr" class="sub-panel active">
           <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Dosya Yöneticisi</h2>
-              <div class="row">
-                <button id="file-mkdir-toggle" class="btn btn-sm">+ Klasör</button>
-                <label class="btn btn-primary btn-sm" style="cursor: pointer;">
-                  ⬆️ Yükle
-                  <input id="file-upload-input" type="file" class="hidden" />
-                </label>
-              </div>
+            <div class="file-toolbar">
+              <select id="root-select" class="select select-sm select-auto"></select>
+              <button id="file-up-btn" class="btn btn-sm" type="button">⬆️ Üst</button>
+              <span id="path-breadcrumb" class="path-box muted">/</span>
+              <button id="file-mkdir-toggle" class="btn btn-sm" type="button">📁+</button>
+              <label class="btn btn-primary btn-sm file-upload-lbl">
+                📤 Yükle
+                <input id="file-upload-input" type="file" hidden />
+              </label>
+              <button id="file-refresh-btn" class="btn btn-sm" type="button">↻</button>
             </div>
-            <div id="mkdir-row" class="row hidden" style="margin-bottom: 10px;">
+            <div id="mkdir-row" class="row hidden" style="margin-bottom: 8px;">
               <input id="mkdir-input" class="input" type="text" placeholder="Yeni klasör adı..." />
-              <button id="mkdir-create-btn" class="btn btn-primary btn-sm">Oluştur</button>
+              <button id="mkdir-create-btn" class="btn btn-primary btn-sm" type="button">Oluştur</button>
             </div>
-            <div class="row" style="margin-bottom: 8px;">
-              <select id="root-select" class="select"></select>
-              <button id="file-up-btn" class="btn btn-sm">⬆ Üst</button>
-              <button id="file-refresh-btn" class="btn btn-sm btn-icon" title="Yenile">↻</button>
+            <div class="row" style="margin-bottom: 10px;">
+              <input id="file-search-input" class="input" type="text" placeholder="Bu klasörde ara..." />
             </div>
-            <input id="file-search-input" class="input" type="search" placeholder="Bu klasörde dosya ara..." style="margin-bottom: 8px;" />
-            <div id="path-breadcrumb" class="muted" style="margin-bottom: 8px;">/</div>
             <div id="file-list" class="list"></div>
           </div>
         </div>
@@ -636,130 +495,254 @@
         <div id="files-panel-clip" class="sub-panel">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Pano Senkronizasyonu</h2>
-              <button id="clip-pull-btn" class="btn btn-sm">PC'den Al</button>
+              <span class="card-title">📋 Çift Yönlü Pano</span>
+              <div class="row">
+                <button id="clip-pull-btn" class="btn btn-sm" type="button">⬇️ PC'den Al</button>
+                <button id="clip-push-btn" class="btn btn-primary btn-sm" type="button">⬆️ PC'ye Gönder</button>
+              </div>
             </div>
-            <textarea id="clip-text" class="textarea" rows="4" placeholder="Bilgisayar panosuyla paylaşılacak metin..."></textarea>
-            <div class="row" style="margin-top: 8px; justify-content: flex-end;">
-              <button id="clip-push-btn" class="btn btn-primary btn-sm">PC Panosuna Gönder</button>
-            </div>
+            <textarea id="clip-text" class="textarea" rows="6" placeholder="Metni yazıp PC panosuna gönderin veya PC'deki panoyu çekin..."></textarea>
           </div>
         </div>
       </section>
 
-      <!-- Tab 5: Apps, Processes & Shell -->
+      <!-- Tab 5: Sistem, Makrolar, İşlemler & Uzak Bağlantı -->
       <section id="tab-apps" class="tab-panel">
-        <div class="segmented segmented-4">
-          <button class="seg-btn active" data-apps-panel="apps-panel-apps" type="button">🚀 Hızlı</button>
-          <button class="seg-btn" data-apps-panel="apps-panel-wins" type="button">🪟 Pencere</button>
-          <button class="seg-btn" data-apps-panel="apps-panel-procs" type="button">⚙️ İşlem</button>
-          <button class="seg-btn" data-apps-panel="apps-panel-shell" type="button">💻 Komut</button>
+        <div class="segmented segmented-5">
+          <button class="seg-btn active" data-apps-panel="apps-panel-telemetry" type="button">📊 Telemetri</button>
+          <button class="seg-btn" data-apps-panel="apps-panel-apps" type="button">⚡ Makro & App</button>
+          <button class="seg-btn" data-apps-panel="apps-panel-wins" type="button">🪟 Pencereler</button>
+          <button class="seg-btn" data-apps-panel="apps-panel-procs" type="button">⚙️ İşlemler</button>
+          <button class="seg-btn" data-apps-panel="apps-panel-shell" type="button">💻 Terminal</button>
         </div>
 
-        <div id="apps-panel-apps" class="sub-panel active">
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">🎹 Hızlı Makrolar</h2>
-              <div class="row">
-                <button id="tools-macro-add-btn" class="btn btn-sm" type="button">+ Makro</button>
+        <!-- Alt Panel 1: Telemetri + Uzak Bağlantı + Kayıtlı PC -->
+        <div id="apps-panel-telemetry" class="sub-panel active">
+          <div class="card hero-strip">
+            <div class="hero-top">
+              <div>
+                <div id="pc-name" class="card-title">Bilgisayar</div>
+                <div id="uptime-val" class="muted small">Açık kalma: -</div>
+              </div>
+              <div class="row" style="flex-wrap:wrap;">
+                <span id="sys-os-badge" class="badge">🖥️ Windows</span>
+                <span id="overview-vol-badge" class="badge">🔊 -</span>
+                <span id="gpu-badge-val" class="badge">-</span>
+                <span id="ping-badge-val" class="badge">-- ms</span>
               </div>
             </div>
-            <div id="tools-macro-grid" class="macro-grid"></div>
+            <div class="hero-pills">
+              <div class="stat-pill">
+                <span class="stat-lbl">CPU</span>
+                <span id="cpu-val" class="stat-val">-</span>
+                <div class="progress-track" style="margin:4px 0;"><div id="cpu-bar" class="progress-fill" style="width:0%"></div></div>
+                <span id="cpu-sub" class="muted small">-</span>
+              </div>
+              <div class="stat-pill">
+                <span class="stat-lbl">RAM</span>
+                <span id="ram-val" class="stat-val">-</span>
+                <div class="progress-track" style="margin:4px 0;"><div id="ram-bar" class="progress-fill" style="width:0%"></div></div>
+                <span id="ram-sub" class="muted small">-</span>
+              </div>
+              <div class="stat-pill">
+                <span class="stat-lbl">Disk &amp; Pil</span>
+                <span id="disk-val" class="stat-val">-</span>
+                <div class="progress-track" style="margin:4px 0;"><div id="disk-bar" class="progress-fill" style="width:0%"></div></div>
+                <span id="disk-sub" class="muted small">-</span>
+                <div style="margin-top:4px; display:flex; align-items:center; gap:6px;">
+                  <span id="battery-val" class="badge">AC</span>
+                  <span id="battery-sub" class="muted small">-</span>
+                  <div class="progress-track" style="flex:1;"><div id="battery-bar" class="progress-fill" style="width:100%"></div></div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Hızlı Uygulamalar</h2>
-              <div class="row">
-                <button id="app-add-toggle" class="btn btn-sm">+ Ekle</button>
-                <button id="app-edit-toggle" class="btn btn-sm">Düzenle</button>
+            <div class="segmented segmented-4" style="margin-bottom: 10px;">
+              <button class="seg-btn active" data-detail-panel="detail-chart" type="button">📈 Grafik</button>
+              <button class="seg-btn" data-detail-panel="detail-cores" type="button">🧠 Çekirdek</button>
+              <button class="seg-btn" data-detail-panel="detail-disks" type="button">💾 Diskler</button>
+              <button class="seg-btn" data-detail-panel="detail-net" type="button">🌐 Ağ</button>
+            </div>
+
+            <div id="detail-chart" class="sub-panel active">
+              <div class="legend-row">
+                <span class="legend-pill"><span class="legend-dot" style="background: #38bdf8;"></span>CPU <span id="chart-cpu-now">0%</span></span>
+                <span class="legend-pill"><span class="legend-dot" style="background: #22c55e;"></span>RAM <span id="chart-ram-now">0%</span></span>
+              </div>
+              <div class="sparkline-wrap">
+                <svg id="detail-sparkline" class="sparkline-svg" viewBox="0 0 300 90" preserveAspectRatio="none">
+                  <path id="cpu-area" d="" fill="rgba(56,189,248,0.18)"></path>
+                  <polyline id="cpu-line" points="" fill="none" stroke="#38bdf8" stroke-width="2"></polyline>
+                  <path id="ram-area" d="" fill="rgba(34,197,94,0.14)"></path>
+                  <polyline id="ram-line" points="" fill="none" stroke="#22c55e" stroke-width="2"></polyline>
+                </svg>
               </div>
             </div>
-            <div id="app-add-form" class="hidden" style="margin-bottom: 10px;">
-              <div class="row" style="margin-bottom: 6px;">
-                <input id="new-app-name" class="input" type="text" placeholder="Ad (Örn: Steam, ChatGPT)" />
-              </div>
-              <div class="row">
-                <input id="new-app-cmd" class="input" type="text" placeholder="Komut veya https://..." />
-                <button id="new-app-save-btn" class="btn btn-primary btn-sm">Kaydet</button>
-              </div>
+
+            <div id="detail-cores" class="sub-panel">
+              <div id="cpu-cores-grid" class="cores-grid"></div>
             </div>
-            <div id="apps-grid" class="btn-grid"></div>
+
+            <div id="detail-disks" class="sub-panel">
+              <div id="disks-list" class="disk-list"></div>
+            </div>
+
+            <div id="detail-net" class="sub-panel">
+              <div class="net-totals-bar">
+                <span>↓ <strong id="net-down-val">0 KB/s</strong></span>
+                <span>↑ <strong id="net-up-val">0 KB/s</strong></span>
+                <div id="net-totals" style="display:flex; gap:12px; flex-wrap:wrap;"></div>
+              </div>
+              <div id="ip-list" class="net-list"></div>
+            </div>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">PC'de Bağlantı Aç</h2>
+          <div class="bento-2">
+            <div id="remote-card" class="card">
+              <div class="card-header">
+                <span class="card-title">🌍 Uzak Erişim (Dış Ağ)</span>
+                <span id="remote-status-badge" class="badge">Hazırlanıyor</span>
+              </div>
+              <p id="remote-help-note" class="muted small" style="margin-bottom: 6px;">Diğer ağlardan erişim linki</p>
+              <div id="remote-url-box" class="remote-url-box">-</div>
+              <div class="row" style="flex-wrap: wrap;">
+                <button id="remote-copy-link-btn" class="btn btn-primary btn-sm" type="button">📋 Linki Kopyala</button>
+                <button id="remote-toggle-btn" class="btn btn-sm" type="button">⏸️ Uzaktan Erişimi Kapat</button>
+                <button id="remote-restart-btn" class="btn btn-sm" type="button">↻ Yenile</button>
+                <button id="remote-switch-btn" class="btn btn-sm" type="button">⇄ Sağlayıcı</button>
+                <button id="relay-config-toggle" class="btn btn-sm" type="button">⚙️ Render Ayarı</button>
+              </div>
+              <div id="relay-config-panel" class="relay-drawer hidden">
+                <input id="relay-url-input" class="input" type="url" placeholder="https://sqnova-relay.onrender.com" />
+                <input id="relay-secret-input" class="input" type="password" placeholder="Relay Secret" />
+                <div class="row">
+                  <button id="relay-save-btn" class="btn btn-primary btn-sm" type="button">Kaydet</button>
+                </div>
+              </div>
             </div>
-            <div class="row">
-              <input id="url-input" class="input" type="url" placeholder="https://..." />
-              <button id="url-open-btn" class="btn btn-primary">Aç</button>
+
+            <div id="saved-pc-card" class="card">
+              <div class="card-header">
+                <span class="card-title">📱 Kayıtlı Oturum</span>
+                <span id="saved-pc-badge" class="badge">Bağlı</span>
+              </div>
+              <p id="saved-pc-info" class="muted small" style="margin-bottom: 10px;">Bu bilgisayar kalıcı eşleştirme ile kayıtlı.</p>
+              <div class="row">
+                <button id="copy-pair-link-btn" class="btn btn-sm" type="button">🔗 Kalıcı Bağlantı</button>
+                <button id="forget-pc-btn" class="btn btn-danger btn-sm" type="button">🗑️ Unut</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="diag-card" class="card">
+            <div class="card-header">
+              <span class="card-title">🩺 Bileşen Durumu</span>
+              <span class="badge">sqnova</span>
+            </div>
+            <p class="muted small">Telemetri WebSocket akışı 2 sn aralıklarla güncel donanım ve ağ durumunu bildirir.</p>
+          </div>
+        </div>
+
+        <!-- Alt Panel 2: Makrolar & Hızlı Başlat -->
+        <div id="apps-panel-apps" class="sub-panel">
+          <div class="bento-2">
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">🎛️ Otomasyon Makroları</span>
+                <button id="tools-macro-add-btn" class="btn btn-primary btn-sm" type="button">+ Makro Ekle</button>
+              </div>
+              <div id="tools-macro-grid" class="macro-grid"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">🚀 Hızlı Başlat & Web URL</span>
+                <div class="row">
+                  <button id="app-add-toggle" class="btn btn-sm" type="button">+ Ekle</button>
+                  <button id="app-edit-toggle" class="btn btn-sm" type="button">Düzenle</button>
+                </div>
+              </div>
+              <div id="app-add-form" class="row hidden" style="margin-bottom: 10px; flex-wrap: wrap;">
+                <input id="new-app-name" class="input" type="text" placeholder="Uygulama adı" />
+                <input id="new-app-cmd" class="input" type="text" placeholder="Komut (ör. notepad)" />
+                <button id="new-app-save-btn" class="btn btn-primary btn-sm" type="button">Kaydet</button>
+              </div>
+              <div id="apps-grid" class="apps-grid"></div>
+              <div class="row" style="margin-top: 12px;">
+                <input id="url-input" class="input" type="text" placeholder="PC'de açılacak web sitesi (https://...)" />
+                <button id="url-open-btn" class="btn btn-primary" type="button">Aç</button>
+              </div>
             </div>
           </div>
         </div>
 
+        <!-- Alt Panel 3: Açık Pencereler -->
         <div id="apps-panel-wins" class="sub-panel">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Açık Pencereler</h2>
-              <button id="win-refresh-btn" class="btn btn-sm">Yenile</button>
+              <span class="card-title">🪟 Açık Pencereler</span>
+              <button id="win-refresh-btn" class="btn btn-sm" type="button">↻ Yenile</button>
             </div>
             <div id="windows-list" class="list"></div>
           </div>
         </div>
 
+        <!-- Alt Panel 4: İşlemler -->
         <div id="apps-panel-procs" class="sub-panel">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Çalışan İşlemler</h2>
-              <button id="proc-refresh-btn" class="btn btn-sm">Yenile</button>
+              <span class="card-title">⚙️ Çalışan İşlemler</span>
+              <div class="row">
+                <input id="proc-search" class="input" style="max-width: 170px;" type="text" placeholder="Uygulama ara..." />
+                <button id="proc-refresh-btn" class="btn btn-sm" type="button">↻</button>
+              </div>
             </div>
-            <input id="proc-search" class="input" type="search" placeholder="İşlem adı veya PID ara..." style="margin-bottom: 10px;" />
             <div id="proc-list" class="list"></div>
           </div>
         </div>
 
+        <!-- Alt Panel 5: Terminal -->
         <div id="apps-panel-shell" class="sub-panel">
           <div id="shell-card" class="card">
             <div class="card-header">
-              <h2 class="card-title">PowerShell Terminal</h2>
-              <span id="shell-badge" class="muted">Durum kontrol ediliyor</span>
+              <span class="card-title">💻 PowerShell Hızlı Komut</span>
+              <span id="shell-badge" class="badge">Kapalı</span>
             </div>
+            <p id="shell-disabled-msg" class="muted small">Güvenlik için uzak kabuk kapalıdır.</p>
             <div id="shell-controls" class="hidden">
-              <div class="row" style="margin-bottom: 8px;">
-                <input id="shell-input" class="input" type="text" placeholder="Örn: Get-Date" />
-                <button id="shell-run-btn" class="btn btn-primary">Çalıştır</button>
+              <div class="row">
+                <input id="shell-input" class="input" type="text" placeholder="Komut yazın (ör. ipconfig /all)" />
+                <button id="shell-run-btn" class="btn btn-primary" type="button">Çalıştır</button>
               </div>
               <pre id="shell-output" class="terminal-out hidden"></pre>
             </div>
-            <p id="shell-disabled-msg" class="muted hidden" style="margin:0;">
-              Güvenlik nedeniyle kapalı. Etkinleştirmek için <code>panel_config.json</code> dosyasında <code>"allow_shell": true</code> yapıp paneli yeniden başlatın.
-            </p>
           </div>
         </div>
+
+        <p class="brand-footer">Bu bir <strong>sqnova software</strong> ürünüdür.</p>
       </section>
-      <footer class="brand-footer">Bu bir <strong>sqnova software</strong> ürünüdür.</footer>
     </main>
 
-    <!-- Bottom Nav -->
-    <nav class="bottom-nav">
-      <button class="nav-btn active" data-tab="tab-screen"><span class="ico">🖥️</span><span>Canlı</span></button>
-      <button class="nav-btn" data-tab="tab-deck"><span class="ico">🎛️</span><span>Deck</span></button>
-      <button class="nav-btn" data-tab="tab-overview"><span class="ico">📊</span><span>Genel</span></button>
-      <button class="nav-btn" data-tab="tab-media"><span class="ico">🔊</span><span>Medya</span></button>
-      <button class="nav-btn" data-tab="tab-files"><span class="ico">📁</span><span>Dosya</span></button>
-      <button class="nav-btn" data-tab="tab-apps"><span class="ico">⚡</span><span>Araçlar</span></button>
+    <!-- Floating Bottom Pill Dock (5 Ana Sekme) -->
+    <nav class="bottom-nav" aria-label="Ana Menü">
+      <button class="nav-btn active" data-tab="tab-screen" type="button"><span class="ico">🖥️</span><span>Canlı</span></button>
+      <button class="nav-btn" data-tab="tab-deck" type="button"><span class="ico">🎛️</span><span>PhoneBox</span></button>
+      <button class="nav-btn" data-tab="tab-media" type="button"><span class="ico">🔊</span><span>Medya</span></button>
+      <button class="nav-btn" data-tab="tab-files" type="button"><span class="ico">📁</span><span>Dosya</span></button>
+      <button class="nav-btn" data-tab="tab-apps" type="button"><span class="ico">⚡</span><span>Sistem</span></button>
     </nav>
   </div>
 
-  <!-- Confirm Modal -->
+  <!-- Confirmation Modal -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <div class="modal-card">
-      <h3 id="modal-title" style="margin:0 0 8px;">Onay</h3>
-      <p id="modal-msg" class="muted" style="margin:0 0 18px;"></p>
-      <div class="row" style="justify-content: flex-end;">
-        <button id="modal-cancel" class="btn btn-sm">Vazgeç</button>
-        <button id="modal-confirm" class="btn btn-danger btn-sm">Onayla</button>
+      <h3 id="modal-title">Onay</h3>
+      <p id="modal-msg" class="muted"></p>
+      <div class="row" style="margin-top: 14px; justify-content: flex-end;">
+        <button id="modal-cancel" class="btn" type="button">Vazgeç</button>
+        <button id="modal-confirm" class="btn btn-danger" type="button">Onayla</button>
       </div>
     </div>
   </div>
@@ -767,182 +750,172 @@
   <!-- Voice Command Modal -->
   <div id="voice-modal" class="modal-backdrop hidden">
     <div class="voice-sheet">
-      <div class="card-header" style="margin-bottom: 0;">
-        <h3 style="margin:0; font-size:1.05rem;">🎙️ Sesli Komut ile Yönet</h3>
+      <div class="card-header" style="margin-bottom: 2px;">
+        <h3 style="margin: 0; font-size: 1rem;">🎙️ Sesli Komut & Yazdırma</h3>
         <button id="voice-close-btn" class="btn btn-sm btn-icon" type="button">✕</button>
       </div>
       <div class="voice-mic-wrap">
-        <button id="voice-mic-btn" class="voice-mic-btn" type="button" title="Konuşmaya Başla">🎙️</button>
-        <div id="voice-status-text" class="muted" style="text-align:center;">Mikrofona dokunup Türkçe komut söyleyin</div>
+        <button id="voice-mic-btn" class="voice-mic-btn" type="button">🎙️</button>
+        <div id="voice-status-text" class="muted small">Konuşmak için mikrofona dokunun</div>
       </div>
       <div id="voice-transcript" class="voice-transcript muted">Henüz komut yok...</div>
       <div id="voice-result" class="voice-reply hidden"></div>
       <div class="row">
-        <input id="voice-text-input" class="input" type="text" placeholder="Veya komutu buraya yazın..." />
-        <button id="voice-send-btn" class="btn btn-primary btn-sm" type="button">Çalıştır</button>
+        <input id="voice-text-input" class="input" type="text" placeholder="Örn: YouTube aç, sesi yüzde 40 yap, Chrome aç..." />
+        <button id="voice-send-btn" class="btn btn-primary" type="button">Çalıştır</button>
       </div>
       <div class="voice-chips">
-        <button class="voice-chip" data-voice-sample="Claude uygulamasını aç izin ver" type="button">Claude aç izin ver</button>
-        <button class="voice-chip" data-voice-sample="Antigravity i aç izin ver" type="button">Antigravity aç izin ver</button>
-        <button class="voice-chip" data-voice-sample="İzin ver" type="button">İzin ver</button>
-        <button class="voice-chip" data-voice-sample="Sesi %40 yap" type="button">Sesi %40 yap</button>
-        <button class="voice-chip" data-voice-sample="YouTube'da lofi aç" type="button">YouTube'da lofi aç</button>
+        <button class="voice-chip" data-voice-sample="YouTube aç" type="button">YouTube aç</button>
+        <button class="voice-chip" data-voice-sample="Chrome aç" type="button">Chrome aç</button>
+        <button class="voice-chip" data-voice-sample="sesi azalt" type="button">Sesi azalt</button>
+        <button class="voice-chip" data-voice-sample="ekranı kilitle" type="button">Ekranı kilitle</button>
+        <button class="voice-chip" data-voice-sample="müziği duraklat" type="button">Oynat/Duraklat</button>
       </div>
     </div>
   </div>
 
-  <!-- Deck Widget Picker Modal -->
+  <!-- PhoneBox Eklenti Katalog Modalı -->
   <div id="deck-widget-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-card-wide">
       <div class="card-header" style="margin-bottom: 10px;">
-        <h3 style="margin:0; font-size:1.02rem;">🧩 Widget Kataloğu</h3>
+        <h3 style="margin:0; font-size:1.02rem;">🧩 PhoneBox Eklentileri (37 Modül)</h3>
         <button class="btn btn-sm btn-icon" data-close-modal="deck-widget-modal" type="button">✕</button>
       </div>
       <div id="deck-catalog-list" class="deck-modal-scroll"></div>
     </div>
   </div>
 
-  <!-- Deck Template Picker Modal -->
-  <div id="deck-template-modal" class="modal-backdrop hidden">
-    <div class="modal-card modal-card-wide">
-      <div class="card-header" style="margin-bottom: 10px;">
-        <h3 style="margin:0; font-size:1.02rem;">📋 Hazır PhoneBox Şablonları</h3>
-        <button class="btn btn-sm btn-icon" data-close-modal="deck-template-modal" type="button">✕</button>
-      </div>
-      <div id="deck-template-list" class="deck-modal-scroll"></div>
-    </div>
-  </div>
-
-  <!-- Deck Integrations Modal -->
+  <!-- PhoneBox Entegrasyon Ayarları Modalı -->
   <div id="deck-integrations-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-card-wide">
       <div class="card-header" style="margin-bottom: 10px;">
-        <h3 style="margin:0; font-size:1.02rem;">⚙️ Bağlantılar & Ayarlar</h3>
+        <h3 style="margin:0; font-size:1.02rem;">⚙️ PhoneBox Bağlantı & Konum Ayarları</h3>
         <button class="btn btn-sm btn-icon" data-close-modal="deck-integrations-modal" type="button">✕</button>
       </div>
-      <div class="deck-modal-scroll deck-form">
+      <div class="deck-form-grid">
         <label class="field-lbl">Hava Durumu Şehri
           <input id="int-weather-city" class="input" type="text" placeholder="Istanbul" />
         </label>
-        <label class="field-lbl">Canlı Ping Hedefi
+        <label class="field-lbl">Ping Sunucusu
           <input id="int-ping-host" class="input" type="text" placeholder="1.1.1.1" />
         </label>
-
-        <div class="deck-form-section">
-          <div class="row" style="justify-content:space-between;">
-            <strong>🎥 OBS Studio (WebSocket v5)</strong>
-            <input id="int-obs-enabled" type="checkbox" />
-          </div>
-          <div class="row">
-            <input id="int-obs-host" class="input" type="text" placeholder="127.0.0.1" />
-            <input id="int-obs-port" class="input" type="number" placeholder="4455" style="max-width:96px;" />
-          </div>
-          <input id="int-obs-password" class="input" type="password" placeholder="OBS Şifresi (değiştirmek için girin)" />
-        </div>
-
-        <div class="deck-form-section">
-          <div class="row" style="justify-content:space-between;">
-            <strong>🏠 Home Assistant</strong>
-            <input id="int-ha-enabled" type="checkbox" />
-          </div>
+        <label class="checkbox-row"><input id="int-obs-enabled" type="checkbox" /> OBS WebSocket Etkinleştir</label>
+        <label class="checkbox-row"><input id="int-docker-enabled" type="checkbox" checked /> Docker Takibini Etkinleştir</label>
+        <label class="field-lbl">OBS WebSocket Host
+          <input id="int-obs-host" class="input" type="text" placeholder="127.0.0.1" />
+        </label>
+        <label class="field-lbl">OBS Port
+          <input id="int-obs-port" class="input" type="number" placeholder="4455" />
+        </label>
+        <label class="field-lbl">OBS Şifre (Opsiyonel)
+          <input id="int-obs-password" class="input" type="password" placeholder="OBS Password" />
+        </label>
+        <label class="checkbox-row"><input id="int-ha-enabled" type="checkbox" /> Home Assistant Etkinleştir</label>
+        <label class="field-lbl">Home Assistant URL
           <input id="int-ha-url" class="input" type="url" placeholder="http://homeassistant.local:8123" />
+        </label>
+        <label class="field-lbl">Home Assistant Token
           <input id="int-ha-token" class="input" type="password" placeholder="Long-Lived Access Token" />
-          <input id="int-ha-entities" class="input" type="text" placeholder="Entity IDs (ör: light.masa, switch.monitor)" />
-        </div>
-
-        <div class="deck-form-section">
-          <div class="row" style="justify-content:space-between;">
-            <strong>🐳 Docker Konteyner İzleme</strong>
-            <input id="int-docker-enabled" type="checkbox" checked />
-          </div>
-        </div>
-
-        <div class="deck-form-section">
-          <strong>🔔 Gelen Webhook Adresi</strong>
+        </label>
+        <label class="field-lbl" style="grid-column: 1 / -1;">Home Assistant Varlıkları (virgülle)
+          <input id="int-ha-entities" class="input" type="text" placeholder="light.masa, switch.oda" />
+        </label>
+        <div class="field-lbl" style="grid-column: 1 / -1;">
+          <span>Webhook Alıcı URL</span>
           <div class="row">
             <input id="int-webhook-url" class="input" type="text" readonly />
             <button id="int-webhook-copy" class="btn btn-sm" type="button">Kopyala</button>
+            <button id="int-webhook-regen" class="btn btn-sm" type="button">Yenile</button>
           </div>
-          <button id="int-webhook-regen" class="btn btn-sm" type="button">Anahtarı Yenile</button>
         </div>
-
-        <button id="int-save-btn" class="btn btn-primary" type="button">💾 Ayarları Kaydet</button>
+      </div>
+      <div class="row" style="margin-top:14px; justify-content:flex-end;">
+        <button class="btn" data-close-modal="deck-integrations-modal" type="button">Kapat</button>
+        <button id="int-save-btn" class="btn btn-primary" type="button">Kaydet</button>
       </div>
     </div>
   </div>
 
-  <!-- Macro Editor Modal -->
+  <!-- Makro Düzenleyici Modalı -->
   <div id="macro-editor-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-card-wide">
       <div class="card-header" style="margin-bottom: 10px;">
-        <h3 style="margin:0; font-size:1.02rem;">🎹 Makro Ekle / Düzenle</h3>
+        <h3 id="macro-editor-title" style="margin:0; font-size:1.02rem;">🎛️ Makro Düzenle</h3>
         <button class="btn btn-sm btn-icon" data-close-modal="macro-editor-modal" type="button">✕</button>
       </div>
-      <div class="deck-modal-scroll deck-form">
-        <input id="macro-edit-id" type="hidden" />
-        <div class="row">
-          <input id="macro-edit-icon" class="input" type="text" value="⚡" maxlength="8" style="max-width:64px; text-align:center;" />
-          <input id="macro-edit-name" class="input" type="text" placeholder="Makro Adı (Örn: Kayıt Al)" />
-        </div>
-        <div class="row">
+      <input id="macro-edit-id" type="hidden" />
+      <div class="deck-form-grid">
+        <label class="field-lbl">Görünen Ad
+          <input id="macro-edit-name" class="input" type="text" placeholder="Örn: Pano Temizle" />
+        </label>
+        <label class="field-lbl">İkon
+          <input id="macro-edit-icon" class="input" type="text" placeholder="⚡" maxlength="4" />
+        </label>
+        <label class="field-lbl">Eylem Türü
           <select id="macro-edit-kind" class="select">
-            <option value="combo">Klavye Kısayolu (ctrl+shift+r)</option>
-            <option value="snippet">Metin Yazdır (Snippet)</option>
-            <option value="window_snap">Pencere Düzeni (left/right/maximize/show_desktop)</option>
-            <option value="virtual_desktop">Sanal Masaüstü (prev/next/new/overview)</option>
-            <option value="app">Hızlı Uygulama ID</option>
-            <option value="url">Web Adresi (https://...)</option>
-            <option value="media">Medya Komutu (play_pause/next/prev)</option>
-            <option value="power">Güç Komutu (lock/monitor_off)</option>
-            <option value="panic_mute">Acil Sessiz (mute/unmute)</option>
+            <option value="combo">Klavye Kısayolu (ctrl+shift+s vb.)</option>
+            <option value="snippet">Hazır Metin Yazdır</option>
+            <option value="app">Uygulama Aç (chrome, code vb.)</option>
+            <option value="url">Web Adresi Aç (https://...)</option>
+            <option value="window_snap">Pencere Konumla (left/right/maximize/minimize)</option>
+            <option value="virtual_desktop">Sanal Masaüstü (next/prev/new/close)</option>
+            <option value="media">Medya Tuşu (play_pause/next/prev/mute)</option>
+            <option value="power">Güç Eylemi (lock/sleep)</option>
+            <option value="panic_mute">Panik Susturma (Mikrofon + Ses Kapat)</option>
           </select>
-          <input id="macro-edit-color" type="color" value="#38bdf8" class="macro-color-picker" />
-        </div>
-        <input id="macro-edit-value" class="input" type="text" placeholder="Değer (Örn: win+shift+s veya merhaba@mail.com)" />
-        <label class="muted row" style="gap:6px; cursor:pointer;">
+        </label>
+        <label class="field-lbl">Hedef / Parametre
+          <input id="macro-edit-value" class="input" type="text" placeholder="ctrl+c veya https://..." />
+        </label>
+        <label class="field-lbl">Renk Vurgusu
+          <input id="macro-edit-color" class="input" type="color" value="#38bdf8" style="height:40px; padding:4px;" />
+        </label>
+        <label class="checkbox-row" style="align-self: end; padding-bottom: 8px;">
           <input id="macro-edit-confirm" type="checkbox" /> Çalıştırmadan önce onay iste
         </label>
-        <div class="row">
-          <button id="macro-delete-btn" class="btn btn-danger btn-sm hidden" type="button">Sil</button>
-          <button id="macro-save-btn" class="btn btn-primary" style="flex:1;" type="button">💾 Makroyu Kaydet</button>
+      </div>
+      <p id="macro-edit-hint" class="muted small" style="margin-top:8px;">İpucu: Kısayol için ctrl+alt+t gibi "+" ile birleştirilmiş tuşlar yazın.</p>
+      <div class="row" style="margin-top:14px; justify-content:space-between;">
+        <button id="macro-delete-btn" class="btn btn-danger hidden" type="button">Sil</button>
+        <div class="row" style="margin-left:auto;">
+          <button class="btn" data-close-modal="macro-editor-modal" type="button">İptal</button>
+          <button id="macro-save-btn" class="btn btn-primary" type="button">Kaydet</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Deck All Pages Overview Modal -->
+  <!-- Sayfa Genel Bakış Modalı -->
   <div id="deck-overview-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-card-wide">
       <div class="card-header" style="margin-bottom: 10px;">
-        <h3 style="margin:0; font-size:1.02rem;">🗂️ Tüm Sayfalar</h3>
+        <h3 style="margin:0; font-size:1.02rem;">🗂️ PhoneBox Sayfaları</h3>
         <button class="btn btn-sm btn-icon" data-close-modal="deck-overview-modal" type="button">✕</button>
       </div>
-      <div id="deck-overview-grid" class="deck-overview-grid deck-modal-scroll"></div>
+      <div id="deck-overview-grid" class="deck-overview-grid"></div>
     </div>
   </div>
 
-  <!-- Grouped Process Detail Modal -->
+  <!-- İşlem Grubu Detay Modalı -->
   <div id="proc-group-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-card-wide">
-      <div class="card-header" style="margin-bottom: 10px;">
-        <div>
-          <h3 id="proc-group-title" style="margin:0; font-size:1.02rem;">Uygulama İşlemleri</h3>
-          <div id="proc-group-sub" class="muted" style="font-size:0.75rem;">--</div>
-        </div>
-        <div class="row" style="gap:6px;">
-          <button id="proc-group-killall" class="btn btn-danger btn-sm" type="button">Tümünü Kapat</button>
-          <button class="btn btn-sm btn-icon" data-close-modal="proc-group-modal" type="button">✕</button>
-        </div>
+      <div class="card-header" style="margin-bottom: 6px;">
+        <h3 id="proc-group-title" style="margin:0; font-size:1.02rem;">Uygulama İşlemleri</h3>
+        <button class="btn btn-sm btn-icon" data-close-modal="proc-group-modal" type="button">✕</button>
       </div>
-      <div id="proc-group-pids" class="list deck-modal-scroll"></div>
+      <p id="proc-group-sub" class="muted small" style="margin:0 0 10px;"></p>
+      <div id="proc-group-pids" class="deck-modal-scroll" style="max-height:50vh;"></div>
+      <div class="row" style="margin-top: 12px; justify-content: space-between;">
+        <button id="proc-group-killall" class="btn btn-danger" type="button">Tümünü Sonlandır</button>
+        <button class="btn" data-close-modal="proc-group-modal" type="button">Kapat</button>
+      </div>
     </div>
   </div>
 
-  <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Desk Modundan Çık</button>
-
+  <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Masa Modundan Çık</button>
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova11"></script>
-  <script src="/static/deck.js?v=sqnova11"></script>
+  <script src="/static/app.js?v=sqnova12"></script>
+  <script src="/static/deck.js?v=sqnova12"></script>
 </body>
 </html>
