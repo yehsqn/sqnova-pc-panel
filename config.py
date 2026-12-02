@@ -61,6 +61,41 @@ def _merge_integrations(raw: Any) -> dict[str, Any]:
     return base
 
 
+def _default_peripherals() -> dict[str, Any]:
+    return {
+        "color_hex": "#00f5a0",
+        "secondary_hex": "#00d9f5",
+        "mode": "static",
+        "brightness": 100,
+        "target": "all",
+        "sync_ui": True,
+        "ambilight": False,
+        "keyboard_driver_path": "",
+        "mouse_driver_path": "",
+        "custom_drivers": [],
+    }
+
+
+def _merge_peripherals(raw: Any) -> dict[str, Any]:
+    base = _default_peripherals()
+    if not isinstance(raw, dict):
+        return base
+    for key in ("color_hex", "secondary_hex", "mode", "target", "keyboard_driver_path", "mouse_driver_path"):
+        if key in raw and isinstance(raw[key], str):
+            base[key] = raw[key].strip()
+    if "brightness" in raw:
+        try:
+            base["brightness"] = max(0, min(100, int(raw["brightness"])))
+        except (TypeError, ValueError):
+            pass
+    for bkey in ("sync_ui", "ambilight"):
+        if bkey in raw:
+            base[bkey] = bool(raw[bkey])
+    if isinstance(raw.get("custom_drivers"), list):
+        base["custom_drivers"] = [d for d in raw["custom_drivers"] if isinstance(d, dict)][:20]
+    return base
+
+
 @dataclass
 class PanelConfig:
     """Persisted runtime configuration for the control panel."""
@@ -85,6 +120,7 @@ class PanelConfig:
     weather_city: str = "Istanbul"
     ping_host: str = "1.1.1.1"
     integrations: dict[str, Any] = field(default_factory=_default_integrations)
+    peripherals: dict[str, Any] = field(default_factory=_default_peripherals)
 
     @property
     def file_roots(self) -> dict[str, Path]:
@@ -163,6 +199,7 @@ def load_config(config_path: Path | None = None) -> PanelConfig:
         weather_city=str(data.get("weather_city") or "Istanbul").strip() or "Istanbul",
         ping_host=str(data.get("ping_host") or "1.1.1.1").strip() or "1.1.1.1",
         integrations=_merge_integrations(data.get("integrations")),
+        peripherals=_merge_peripherals(data.get("peripherals")),
     )
 
     if (
