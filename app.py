@@ -93,6 +93,7 @@ from modules.screen_input import (
     capture_screen_frame,
     capture_screen_jpeg,
     click_mouse,
+    get_cursor_state,
     list_monitors,
     mouse_button,
     move_mouse_normalized,
@@ -1492,13 +1493,38 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             "cx": 0.5,
             "cy": 0.5,
             "follow_cursor": False,
+            "draw_cursor": True,
+            "cursor_sync": False,
         }
         max_in_flight = 4
         in_flight = 0
         adaptive_scale = 1.0
         window_open = asyncio.Event()
         window_open.set()
+        send_lock = asyncio.Lock()
         last_roi: dict[str, float] = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0}
+
+        async def cursor_sync() -> None:
+            """Push real PC cursor position ~20Hz, independent of (possibly slow) video frames."""
+            last_sent: tuple[float, float, int] | None = None
+            idle_ticks = 0
+            while True:
+                await asyncio.sleep(0.05)
+                if not settings["active"] or not settings["cursor_sync"]:
+                    continue
+                try:
+                    mon_idx = int(settings["monitor"])
+                    nx, ny, mw, mh = await asyncio.to_thread(get_cursor_state, mon_idx)
+                except Exception:
+                    continue
+                key = (round(nx, 4), round(ny, 4), mon_idx)
+                idle_ticks += 1
+                if key == last_sent and idle_ticks < 20:
+                    continue
+                idle_ticks = 0
+                last_sent = key
+                async with send_lock:
+                    await websocket.send_json({"type": "cursor", "nx": nx, "ny": ny, "mw": mw, "mh": mh})
 
         async def receiver() -> None:
             nonlocal in_flight
@@ -1533,8 +1559,13 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     settings["cy"] = max(0.0, min(1.0, float(msg["cy"])))
                 if "follow_cursor" in msg:
                     settings["follow_cursor"] = bool(msg["follow_cursor"])
+                if "draw_cursor" in msg:
+                    settings["draw_cursor"] = bool(msg["draw_cursor"])
+                if "cursor_sync" in msg:
+                    settings["cursor_sync"] = bool(msg["cursor_sync"])
 
         recv_task = asyncio.create_task(receiver())
+        cursor_task = asyncio.create_task(cursor_sync())
         try:
             while True:
                 if settings["active"]:
@@ -1560,6 +1591,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                                 settings["cx"],
                                 settings["cy"],
                                 settings["follow_cursor"],
+                                settings["draw_cursor"],
                             )
                         else:
                             frame = await asyncio.to_thread(
@@ -1567,19 +1599,26 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                                 settings["monitor"],
                                 eff_q,
                                 eff_w,
+                                1.0,
+                                0.5,
+                                0.5,
+                                False,
+                                settings["draw_cursor"],
                             )
                             roi = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0, "cx": 0.5, "cy": 0.5}
 
                         if any(abs(roi.get(k, 0.0) - last_roi.get(k, 0.0)) > 0.004 for k in ("left", "top", "w", "h", "zoom")):
                             last_roi = dict(roi)
-                            await websocket.send_json({"type": "roi", **roi})
+                            async with send_lock:
+                                await websocket.send_json({"type": "roi", **roi})
 
                         if settings["use_ack"]:
                             in_flight += 1
                             if in_flight >= max_in_flight:
                                 window_open.clear()
                         t_send = loop.time()
-                        await websocket.send_bytes(frame)
+                        async with send_lock:
+                            await websocket.send_bytes(frame)
                         send_dt = loop.time() - t_send
                         if send_dt > 0.07:
                             adaptive_scale = max(0.35, adaptive_scale - 0.12)
@@ -1600,6 +1639,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             pass
         finally:
             recv_task.cancel()
+            cursor_task.cancel()
 
     @app.websocket("/ws/audio-in")
     async def ws_audio_in(websocket: WebSocket) -> None:
