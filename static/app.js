@@ -236,6 +236,7 @@
       } else if (state.streaming) {
         stopScreenStream();
       }
+      if (target === "tab-rgb") loadPeripherals(false);
       if (target === "tab-files") loadFiles();
       if (target === "tab-apps") {
         loadProcesses();
@@ -312,8 +313,8 @@
     rBtn.classList.toggle("btn-danger", state.remoteLocked);
 
     const sBtn = $("screen-lock-btn");
-    sBtn.textContent = state.remoteLocked ? "🔒 Kilitli" : "🔓 Kontrol Açık";
-    sBtn.classList.toggle("btn-danger", state.remoteLocked);
+    sBtn.textContent = state.remoteLocked ? "Kilitli" : "Açık";
+    sBtn.classList.toggle("btn-warn", state.remoteLocked);
 
     const pBtn = $("btn-pc-input-lock");
     pBtn.textContent = state.pcInputLocked ? "🔓 PC Fare/Klavye Aç" : "⌨️ PC Fare/Klavye Kilitle";
@@ -590,10 +591,11 @@
 
   // Screen streaming (hardware canvas ImageBitmap + immediate pipelined ACK + ROI zoom)
   const QUALITY_PRESETS = {
-    ultra: { quality: 34, width: 720 },
-    mobile: { quality: 44, width: 900 },
-    balanced: { quality: 58, width: 1150 },
-    high: { quality: 75, width: 1440 },
+    turbo: { quality: 34, width: 768 },
+    fast: { quality: 42, width: 900 },
+    balanced: { quality: 54, width: 1120 },
+    hd: { quality: 68, width: 1366 },
+    ultra: { quality: 82, width: 1600 },
   };
 
   function isRemoteOrigin() {
@@ -605,13 +607,15 @@
   }
 
   function getActiveStreamPreset() {
-    const key = ($("quality-select") && $("quality-select").value) || "balanced";
-    return QUALITY_PRESETS[key] || QUALITY_PRESETS.balanced;
+    const key = ($("quality-select") && $("quality-select").value) || "turbo";
+    return QUALITY_PRESETS[key] || QUALITY_PRESETS.turbo;
   }
 
-  if (isRemoteOrigin()) {
-    if ($("quality-select")) $("quality-select").value = "balanced";
-    if ($("fps-select")) $("fps-select").value = "30";
+  if ($("quality-select")) {
+    $("quality-select").value = isRemoteOrigin() ? "turbo" : "balanced";
+  }
+  if ($("fps-select")) {
+    $("fps-select").value = "30";
   }
 
   let screenWatchdogTimer = null;
@@ -836,7 +840,7 @@
           fps: Number($("fps-select").value || 20),
           quality: preset.quality,
           width: preset.width,
-          use_ack: true,
+          use_ack: !isRemoteOrigin(),
           zoom: state.zoom,
           cx: state.zoomCx,
           cy: state.zoomCy,
@@ -910,9 +914,8 @@
 
   function startScreenStream() {
     state.streaming = true;
-    $("stream-toggle").textContent = "⏸️ Durdur";
-    $("stream-toggle").classList.remove("btn-primary");
-    $("stream-toggle").classList.add("btn-danger");
+    $("stream-toggle").textContent = "Durdur";
+    $("stream-toggle").classList.remove("nx-bezel-accent");
     updateStreamBadge();
     armScreenWatchdog();
     connectScreenWs();
@@ -922,9 +925,8 @@
   function stopScreenStream() {
     state.streaming = false;
     stopHttpScreenFallback();
-    $("stream-toggle").textContent = "▶️ Başlat";
-    $("stream-toggle").classList.add("btn-primary");
-    $("stream-toggle").classList.remove("btn-danger");
+    $("stream-toggle").textContent = "Başlat";
+    $("stream-toggle").classList.add("nx-bezel-accent");
     updateStreamBadge();
     pushScreenSettings(false);
   }
@@ -1659,6 +1661,12 @@
     if (bestBtn && bestDiff <= 1.25) bestBtn.classList.add("active");
   }
 
+  if ($("speed-pop-toggle") && $("speed-popover")) {
+    $("speed-pop-toggle").addEventListener("click", () => {
+      $("speed-popover").classList.toggle("hidden");
+    });
+  }
+
   if (sensRange) {
     sensRange.addEventListener("input", (e) => setTouchSensitivity(e.target.value));
   }
@@ -2145,10 +2153,10 @@
   // Live Microphone Audio Streaming (Web Audio API PCM16 16kHz)
   function updateMicButtons() {
     const active = state.micListening;
-    $("mic-toggle-btn").textContent = active ? "🔇 Durdur" : "🎙️ Dinle";
+    $("mic-toggle-btn").textContent = active ? "Durdur" : "Dinle";
     $("mic-toggle-btn").classList.toggle("btn-danger", active);
     $("mic-toggle-btn").classList.toggle("btn-primary", !active);
-    $("screen-mic-btn").textContent = active ? "🔊 Dinleniyor" : "🎙️ Dinle";
+    $("screen-mic-btn").title = active ? "PC Ortam Sesi Dinleniyor (Durdur)" : "PC Ortam Sesini Dinle";
     $("screen-mic-btn").classList.toggle("btn-danger", active);
     $("mic-status").textContent = active ? "Canlı Dinleniyor" : "Kapalı";
     if (!active) $("mic-vu-bar").style.width = "0%";
@@ -3242,6 +3250,379 @@
     toast("PC kaydı silindi");
   });
 
+  // =========================================================================
+  // PERIPHERALS, DRIVERS & UNIFIED CROSS-BRAND RGB SYNC STUDIO (tab-rgb)
+  // =========================================================================
+  const rgbStudio = {
+    color_hex: "#00f5a0",
+    secondary_hex: "#00d9f5",
+    mode: "static",
+    brightness: 100,
+    target: "all",
+    sync_ui: true,
+    animTimer: null,
+  };
+
+  function hexToRgbTriplet(hex) {
+    const clean = String(hex || "#00f5a0").trim().replace(/^#/, "");
+    const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean.padEnd(6, "0");
+    const n = parseInt(full.slice(0, 6), 16);
+    if (Number.isNaN(n)) return [0, 245, 160];
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function applyUiAccentColor(hex) {
+    const [r, g, b] = hexToRgbTriplet(hex);
+    const root = document.documentElement;
+    root.style.setProperty("--accent", hex);
+    root.style.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
+  }
+
+  function refreshRgbPreviewVars(displayHex = null) {
+    const activeColor = rgbStudio.mode === "off" ? "#27272a" : (displayHex || rgbStudio.color_hex);
+    const root = document.documentElement;
+    if (rgbStudio.target === "all" || rgbStudio.target === "keyboard") {
+      root.style.setProperty("--rgb-kb-preview", activeColor);
+    }
+    if (rgbStudio.target === "all" || rgbStudio.target === "mouse") {
+      root.style.setProperty("--rgb-ms-preview", activeColor);
+    }
+    if ($("rgb-hex-readout")) {
+      $("rgb-hex-readout").textContent = String(displayHex || rgbStudio.color_hex).toUpperCase();
+    }
+    if (rgbStudio.sync_ui && rgbStudio.mode !== "off") {
+      applyUiAccentColor(displayHex || rgbStudio.color_hex);
+    }
+  }
+
+  function syncRgbControlsUi() {
+    document.querySelectorAll("[data-rgb-target]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.rgbTarget === rgbStudio.target);
+    });
+    document.querySelectorAll("[data-rgb-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.rgbMode === rgbStudio.mode);
+    });
+    document.querySelectorAll("[data-swatch]").forEach((sw) => {
+      sw.classList.toggle("active", sw.dataset.swatch.toLowerCase() === rgbStudio.color_hex.toLowerCase());
+    });
+    if ($("rgb-primary-picker")) $("rgb-primary-picker").value = rgbStudio.color_hex;
+    if ($("rgb-secondary-picker")) $("rgb-secondary-picker").value = rgbStudio.secondary_hex;
+    if ($("rgb-bri-slider")) $("rgb-bri-slider").value = String(rgbStudio.brightness);
+    if ($("rgb-bri-val")) $("rgb-bri-val").textContent = `${rgbStudio.brightness}%`;
+    if ($("rgb-sync-ui-chk")) $("rgb-sync-ui-chk").checked = !!rgbStudio.sync_ui;
+    refreshRgbPreviewVars();
+
+    clearInterval(rgbStudio.animTimer);
+    rgbStudio.animTimer = null;
+    if (rgbStudio.mode === "spectrum") {
+      let hue = 0;
+      rgbStudio.animTimer = setInterval(() => {
+        hue = (hue + 14) % 360;
+        refreshRgbPreviewVars(`hsl(${hue}, 95%, 56%)`);
+      }, 180);
+    }
+  }
+
+  let rgbPushDebounce = null;
+  async function pushRgbSyncNow(silent = false) {
+    clearTimeout(rgbPushDebounce);
+    try {
+      const res = await api("/api/peripherals/rgb", {
+        method: "POST",
+        body: JSON.stringify({
+          color_hex: rgbStudio.color_hex,
+          secondary_hex: rgbStudio.secondary_hex,
+          mode: rgbStudio.mode,
+          brightness: rgbStudio.brightness,
+          target: rgbStudio.target,
+          sync_ui: rgbStudio.sync_ui,
+        }),
+      });
+      const sync = res.sync || {};
+      const activeEngines = [];
+      if (sync.razer_chroma && sync.razer_chroma.ok) {
+        activeEngines.push(`Razer Chroma (${(sync.razer_chroma.endpoints || []).join("+")})`);
+      }
+      if (sync.openrgb && sync.openrgb.ok && sync.openrgb.count > 0) {
+        activeEngines.push(`OpenRGB (${sync.openrgb.count} cihaz)`);
+      }
+      if (sync.windows_lighting) {
+        activeEngines.push("Windows Dinamik Aydınlatma");
+      }
+      const badge = $("rgb-sync-badge");
+      if (badge) {
+        badge.textContent = rgbStudio.mode === "off" ? "Kapalı" : "Eşitlendi";
+      }
+      if ($("rgb-sync-detail")) {
+        $("rgb-sync-detail").textContent = activeEngines.length
+          ? `Aktif Köprüler: ${activeEngines.join(" • ")}`
+          : "Ayar kaydedildi. Farklı marka klavye/mouse kontrolü için OpenRGB veya üretici SDK açık olmalıdır.";
+      }
+      if (!silent) toast("Ekipman rengi eşitlendi");
+    } catch (err) {
+      if (!silent) toast(err.message, true);
+    }
+  }
+
+  function scheduleRgbSync() {
+    clearTimeout(rgbPushDebounce);
+    rgbPushDebounce = setTimeout(() => pushRgbSyncNow(true), 120);
+  }
+
+  function renderPeripheralsData(data) {
+    if (!data) return;
+    const devs = data.devices || [];
+    const devBox = $("periph-devices-list");
+    if (devBox) {
+      devBox.innerHTML = "";
+      if (!devs.length) {
+        devBox.innerHTML = `<div class="muted small">Takılı USB/HID oyuncu ekipmanı bulunamadı.</div>`;
+      } else {
+        devs.forEach((d) => {
+          const catLabel = d.category === "keyboard" ? "KLAVYE" : d.category === "mouse" ? "MOUSE" : "EKİPMAN";
+          const row = document.createElement("div");
+          row.className = "nx-dev-item";
+          row.innerHTML = `
+            <div class="nx-dev-meta">
+              <div class="nx-dev-title">${escapeHtml(d.model)}</div>
+              <div class="nx-dev-sub">${escapeHtml(d.brand)} • ${escapeHtml(d.id)}</div>
+            </div>
+            <span class="badge">${catLabel}</span>
+          `;
+          devBox.appendChild(row);
+        });
+      }
+    }
+
+    const firstKb = devs.find((d) => d.category === "keyboard");
+    const firstMs = devs.find((d) => d.category === "mouse");
+    if ($("viz-kb-label")) $("viz-kb-label").textContent = firstKb ? firstKb.model : "Klavye Algılanmadı";
+    if ($("viz-ms-label")) $("viz-ms-label").textContent = firstMs ? firstMs.model : "Mouse Algılanmadı";
+
+    // Ecosystem SDK bridges
+    const bridgesBox = $("periph-bridges-list");
+    if (bridgesBox && data.bridges) {
+      bridgesBox.innerHTML = "";
+      Object.values(data.bridges).forEach((b) => {
+        const row = document.createElement("div");
+        row.className = "nx-dev-item";
+        row.innerHTML = `
+          <div class="nx-dev-meta">
+            <div class="nx-dev-title">${escapeHtml(b.name)}</div>
+            <div class="nx-dev-sub">${escapeHtml(b.status || "")}</div>
+          </div>
+          <span class="badge ${b.available ? "badge-ok" : ""}">${b.available ? "AKTİF" : "PASİF"}</span>
+        `;
+        bridgesBox.appendChild(row);
+      });
+    }
+
+    // Auto-discovered installed drivers
+    const drvBox = $("periph-drivers-list");
+    if (drvBox) {
+      drvBox.innerHTML = "";
+      (data.drivers || []).forEach((drv) => {
+        const row = document.createElement("div");
+        row.className = "nx-dev-item";
+        const meta = document.createElement("div");
+        meta.className = "nx-dev-meta";
+        meta.innerHTML = `<div class="nx-dev-title">${escapeHtml(drv.name)}</div><div class="nx-dev-sub">${escapeHtml(drv.exe_path || "Sistemde kurulu")}</div>`;
+        row.appendChild(meta);
+        if (drv.exe_path) {
+          const openBtn = document.createElement("button");
+          openBtn.className = "btn btn-sm";
+          openBtn.type = "button";
+          openBtn.textContent = "PC'de Aç";
+          openBtn.addEventListener("click", () => {
+            api("/api/peripherals/driver/launch", {
+              method: "POST",
+              body: JSON.stringify({ exe_path: drv.exe_path }),
+            })
+              .then(() => toast(`${drv.name} açıldı`))
+              .catch((e) => toast(e.message, true));
+          });
+          row.appendChild(openBtn);
+        }
+        drvBox.appendChild(row);
+      });
+    }
+
+    if ($("kb-driver-input") && data.custom_keyboard_driver && !$("kb-driver-input").value) {
+      $("kb-driver-input").value = data.custom_keyboard_driver;
+    }
+    if ($("ms-driver-input") && data.custom_mouse_driver && !$("ms-driver-input").value) {
+      $("ms-driver-input").value = data.custom_mouse_driver;
+    }
+
+    if (data.tuning) {
+      if ($("tune-mspeed")) $("tune-mspeed").value = String(data.tuning.mouse_speed);
+      if ($("tune-mspeed-val")) $("tune-mspeed-val").textContent = String(data.tuning.mouse_speed);
+      if ($("tune-wheel")) $("tune-wheel").value = String(data.tuning.wheel_lines);
+      if ($("tune-wheel-val")) $("tune-wheel-val").textContent = String(data.tuning.wheel_lines);
+      if ($("tune-kspeed")) $("tune-kspeed").value = String(data.tuning.keyboard_speed);
+      if ($("tune-kspeed-val")) $("tune-kspeed-val").textContent = String(data.tuning.keyboard_speed);
+      if ($("tune-precision-chk")) $("tune-precision-chk").checked = !!data.tuning.pointer_precision;
+    }
+
+    if (data.active_rgb && data.active_rgb.color_hex) {
+      rgbStudio.color_hex = data.active_rgb.color_hex;
+      if (data.active_rgb.secondary_hex) rgbStudio.secondary_hex = data.active_rgb.secondary_hex;
+      if (data.active_rgb.mode) rgbStudio.mode = data.active_rgb.mode;
+      if (typeof data.active_rgb.brightness === "number") rgbStudio.brightness = data.active_rgb.brightness;
+      if (data.active_rgb.target) rgbStudio.target = data.active_rgb.target;
+      if (typeof data.active_rgb.sync_ui === "boolean") rgbStudio.sync_ui = data.active_rgb.sync_ui;
+      syncRgbControlsUi();
+    }
+  }
+
+  async function loadPeripherals(force = false) {
+    try {
+      const data = await api(`/api/peripherals?refresh=${force ? 1 : 0}`);
+      renderPeripheralsData(data);
+    } catch (_) {}
+  }
+
+  document.querySelectorAll("[data-rgb-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      rgbStudio.target = btn.dataset.rgbTarget;
+      syncRgbControlsUi();
+      scheduleRgbSync();
+    });
+  });
+
+  document.querySelectorAll("[data-rgb-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      rgbStudio.mode = btn.dataset.rgbMode;
+      syncRgbControlsUi();
+      pushRgbSyncNow(false);
+    });
+  });
+
+  document.querySelectorAll("[data-swatch]").forEach((sw) => {
+    sw.addEventListener("click", () => {
+      rgbStudio.color_hex = sw.dataset.swatch;
+      if (rgbStudio.mode === "off") rgbStudio.mode = "static";
+      syncRgbControlsUi();
+      pushRgbSyncNow(false);
+    });
+  });
+
+  $("rgb-primary-picker")?.addEventListener("input", (e) => {
+    rgbStudio.color_hex = e.target.value;
+    if (rgbStudio.mode === "off") rgbStudio.mode = "static";
+    syncRgbControlsUi();
+    scheduleRgbSync();
+  });
+
+  $("rgb-secondary-picker")?.addEventListener("input", (e) => {
+    rgbStudio.secondary_hex = e.target.value;
+    syncRgbControlsUi();
+    scheduleRgbSync();
+  });
+
+  $("rgb-bri-slider")?.addEventListener("input", (e) => {
+    rgbStudio.brightness = Number(e.target.value);
+    if ($("rgb-bri-val")) $("rgb-bri-val").textContent = `${rgbStudio.brightness}%`;
+    scheduleRgbSync();
+  });
+
+  $("rgb-sync-ui-chk")?.addEventListener("change", (e) => {
+    rgbStudio.sync_ui = e.target.checked;
+    if (rgbStudio.sync_ui) applyUiAccentColor(rgbStudio.color_hex);
+    else applyUiAccentColor("#00f5a0");
+    scheduleRgbSync();
+  });
+
+  $("rgb-apply-btn")?.addEventListener("click", () => pushRgbSyncNow(false));
+  $("periph-rescan-btn")?.addEventListener("click", () => {
+    toast("Donanım ve sürücüler taranıyor...");
+    loadPeripherals(true);
+  });
+
+  $("openrgb-start-btn")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/peripherals/openrgb/start", { method: "POST" });
+      toast(res.message || "OpenRGB kontrol edildi", !res.ok);
+      loadPeripherals(true);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("openrgb-install-btn")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/peripherals/openrgb/install", { method: "POST" });
+      toast(res.message || "Kurulum başlatıldı", !res.ok);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  async function saveCustomDriver(role, inputId) {
+    const val = $(inputId)?.value.trim() || "";
+    try {
+      await api("/api/peripherals/driver/save", {
+        method: "POST",
+        body: JSON.stringify({ role, exe_path: val }),
+      });
+      toast("Sürücü yolu kaydedildi");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function openCustomDriver(inputId) {
+    const val = $(inputId)?.value.trim() || "";
+    if (!val) {
+      toast("Önce sürücü .exe dosya yolunu girin", true);
+      return;
+    }
+    try {
+      await api("/api/peripherals/driver/launch", {
+        method: "POST",
+        body: JSON.stringify({ exe_path: val }),
+      });
+      toast("Sürücü yazılımı PC'de açıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("kb-driver-save-btn")?.addEventListener("click", () => saveCustomDriver("keyboard", "kb-driver-input"));
+  $("kb-driver-open-btn")?.addEventListener("click", () => openCustomDriver("kb-driver-input"));
+  $("ms-driver-save-btn")?.addEventListener("click", () => saveCustomDriver("mouse", "ms-driver-input"));
+  $("ms-driver-open-btn")?.addEventListener("click", () => openCustomDriver("ms-driver-input"));
+
+  let tuneDebounce = null;
+  function pushInputTuning() {
+    clearTimeout(tuneDebounce);
+    tuneDebounce = setTimeout(() => {
+      api("/api/peripherals/tuning", {
+        method: "POST",
+        body: JSON.stringify({
+          mouse_speed: Number($("tune-mspeed")?.value || 10),
+          wheel_lines: Number($("tune-wheel")?.value || 3),
+          keyboard_speed: Number($("tune-kspeed")?.value || 31),
+          pointer_precision: !!$("tune-precision-chk")?.checked,
+        }),
+      }).catch((e) => toast(e.message, true));
+    }, 100);
+  }
+
+  $("tune-mspeed")?.addEventListener("input", (e) => {
+    if ($("tune-mspeed-val")) $("tune-mspeed-val").textContent = e.target.value;
+    pushInputTuning();
+  });
+  $("tune-wheel")?.addEventListener("input", (e) => {
+    if ($("tune-wheel-val")) $("tune-wheel-val").textContent = e.target.value;
+    pushInputTuning();
+  });
+  $("tune-kspeed")?.addEventListener("input", (e) => {
+    if ($("tune-kspeed-val")) $("tune-kspeed-val").textContent = e.target.value;
+    pushInputTuning();
+  });
+  $("tune-precision-chk")?.addEventListener("change", pushInputTuning);
+
   async function initAppData() {
     connectControlWs();
     if ($("tab-screen").classList.contains("active") && !state.userPausedStream) {
@@ -3276,6 +3657,7 @@
       if (remoteState) renderRemoteState(remoteState);
       renderSavedPcCard(sys, wol);
       await loadFiles();
+      loadPeripherals(false);
       window.dispatchEvent(new CustomEvent("sqnova:init", { detail: { sys, audio } }));
     } catch (err) {
       toast(err.message, true);
