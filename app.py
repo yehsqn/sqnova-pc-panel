@@ -9,6 +9,7 @@ import io
 import json
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,7 @@ from modules.integrations import (
 )
 from modules.macros import delete_macro, execute_macro, upsert_macro
 from modules.mic_stream import list_input_devices, stream_microphone_pcm
+from modules.peripherals import PeripheralHub, set_input_tuning
 from modules.remote_tunnel import RemoteTunnelManager
 from modules.voice_commands import execute_voice_command
 from modules.files_clipboard import (
@@ -92,8 +94,12 @@ from modules.screen_input import (
     ScreenCaptureError,
     capture_screen_frame,
     capture_screen_jpeg,
+    encode_screen_grab,
+    grab_screen_raw,
     click_mouse,
+    get_cursor_state,
     list_monitors,
+    mouse_button,
     move_mouse_normalized,
     move_mouse_relative,
     press_key_combo,
@@ -297,6 +303,32 @@ class AiActionRequest(BaseModel):
     app: str = ""
 
 
+class PeripheralRgbRequest(BaseModel):
+    color_hex: str = Field("#00f5a0", max_length=12)
+    secondary_hex: str = Field("#00d9f5", max_length=12)
+    mode: str = Field("static", max_length=24)
+    brightness: int = Field(100, ge=0, le=100)
+    target: str = Field("all", max_length=20)
+    sync_ui: bool = True
+
+
+class PeripheralTuningRequest(BaseModel):
+    mouse_speed: int | None = Field(None, ge=1, le=20)
+    pointer_precision: bool | None = None
+    wheel_lines: int | None = Field(None, ge=1, le=20)
+    keyboard_speed: int | None = Field(None, ge=0, le=31)
+
+
+class PeripheralDriverSaveRequest(BaseModel):
+    role: str = Field("keyboard", max_length=24)
+    exe_path: str = Field("", max_length=500)
+    name: str = Field("", max_length=80)
+
+
+class PeripheralDriverLaunchRequest(BaseModel):
+    exe_path: str = Field(..., min_length=1, max_length=500)
+
+
 _PROXY_HEADER_NAMES = (
     "cf-connecting-ip",
     "cf-ray",
@@ -366,6 +398,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     auth = AuthManager(config.pin, config.secret_key, config.session_ttl_seconds)
     control_lock = ControlLockManager()
     webhook_store = WebhookStore()
+    peripheral_hub = PeripheralHub(config.peripherals)
     pairing_code = secrets.token_urlsafe(16)
     tunnel = tunnel_manager or RemoteTunnelManager(
         port=config.port,
@@ -383,6 +416,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     app.state.pairing_code = pairing_code
     app.state.tunnel = tunnel
     app.state.webhook_store = webhook_store
+    app.state.peripheral_hub = peripheral_hub
 
     def require_user(request: Request) -> None:
         auth.require_auth(request)
@@ -1376,6 +1410,77 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # ---- Peripherals, Drivers & Cross-Brand RGB Sync Hub ----
+    @app.get("/api/peripherals", dependencies=[Depends(require_user)])
+    async def api_peripherals_scan(refresh: int = 0) -> dict[str, Any]:
+        return await asyncio.to_thread(peripheral_hub.scan, bool(refresh), config.peripherals)
+
+    @app.post("/api/peripherals/rgb", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_rgb(payload: PeripheralRgbRequest) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            peripheral_hub.apply_sync,
+            payload.color_hex,
+            payload.mode,
+            payload.brightness,
+            payload.target,
+            payload.secondary_hex,
+            payload.sync_ui,
+        )
+        config.peripherals.update(res.get("state") or {})
+        if not os.environ.get("PANEL_SKIP_SAVE"):
+            save_config(config)
+        return res
+
+    @app.post("/api/peripherals/tuning", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_tuning(payload: PeripheralTuningRequest) -> dict[str, Any]:
+        tuning = await asyncio.to_thread(
+            set_input_tuning,
+            payload.mouse_speed,
+            payload.pointer_precision,
+            payload.wheel_lines,
+            payload.keyboard_speed,
+        )
+        return {"ok": True, "tuning": tuning}
+
+    @app.post("/api/peripherals/driver/save", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_driver_save(payload: PeripheralDriverSaveRequest) -> dict[str, Any]:
+        role = payload.role.strip().lower()
+        clean_path = payload.exe_path.strip().strip('"')
+        if role == "keyboard":
+            config.peripherals["keyboard_driver_path"] = clean_path
+        elif role == "mouse":
+            config.peripherals["mouse_driver_path"] = clean_path
+        else:
+            extra = list(config.peripherals.get("custom_drivers") or [])
+            if clean_path:
+                extra = [d for d in extra if d.get("exe_path") != clean_path]
+                extra.insert(0, {"name": payload.name.strip() or Path(clean_path).stem, "exe_path": clean_path})
+            config.peripherals["custom_drivers"] = extra[:16]
+        if not os.environ.get("PANEL_SKIP_SAVE"):
+            save_config(config)
+        return {"ok": True, "peripherals": config.peripherals}
+
+    @app.post("/api/peripherals/driver/launch", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_driver_launch(payload: PeripheralDriverLaunchRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(peripheral_hub.launch_driver_exe, payload.exe_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/peripherals/openrgb/start", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_openrgb_start(admin: int = 0) -> dict[str, Any]:
+        return await asyncio.to_thread(peripheral_hub.start_openrgb_server, bool(admin))
+
+    @app.post("/api/peripherals/openrgb/install", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_openrgb_install() -> dict[str, Any]:
+        return await asyncio.to_thread(peripheral_hub.install_openrgb_winget)
+
+    @app.get("/api/peripherals/openrgb/install-status", dependencies=[Depends(require_user)])
+    async def api_peripherals_openrgb_install_status() -> dict[str, Any]:
+        return await asyncio.to_thread(peripheral_hub.install_status)
+
     @app.websocket("/ws/control")
     async def ws_control(websocket: WebSocket) -> None:
         if not auth.is_websocket_authenticated(websocket):
@@ -1426,6 +1531,16 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                         click_mouse(btn, False)
                 elif mtype == "mouse_scroll":
                     scroll_mouse(int(msg.get("delta", 0)))
+                elif mtype == "mouse_down":
+                    mouse_button(str(msg.get("button", "left")), True)
+                elif mtype == "mouse_up":
+                    mouse_button(str(msg.get("button", "left")), False)
+                elif mtype == "move_abs":
+                    move_mouse_normalized(
+                        float(msg.get("nx", 0.5)),
+                        float(msg.get("ny", 0.5)),
+                        int(msg.get("monitor", 1)),
+                    )
                 elif mtype == "tap_screen":
                     nx = float(msg.get("nx", 0.5))
                     ny = float(msg.get("ny", 0.5))
@@ -1442,10 +1557,20 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     txt = str(msg.get("text", ""))
                     if txt:
                         await asyncio.to_thread(type_unicode_text, txt)
+                elif mtype == "key_press":
+                    key = str(msg.get("key", ""))
+                    if key:
+                        try:
+                            await asyncio.to_thread(press_key_combo, key)
+                        except ValueError:
+                            pass
                 elif mtype == "key_combo":
                     combo = str(msg.get("combo", ""))
                     if combo:
-                        await asyncio.to_thread(press_key_combo, combo)
+                        try:
+                            await asyncio.to_thread(press_key_combo, combo)
+                        except ValueError:
+                            pass
         except WebSocketDisconnect:
             pass
         except Exception:
@@ -1471,13 +1596,38 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             "cx": 0.5,
             "cy": 0.5,
             "follow_cursor": False,
+            "draw_cursor": True,
+            "cursor_sync": False,
         }
         max_in_flight = 4
         in_flight = 0
         adaptive_scale = 1.0
         window_open = asyncio.Event()
         window_open.set()
+        send_lock = asyncio.Lock()
         last_roi: dict[str, float] = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0}
+
+        async def cursor_sync() -> None:
+            """Push real PC cursor position ~20Hz, independent of (possibly slow) video frames."""
+            last_sent: tuple[float, float, int] | None = None
+            idle_ticks = 0
+            while True:
+                await asyncio.sleep(0.05)
+                if not settings["active"] or not settings["cursor_sync"]:
+                    continue
+                try:
+                    mon_idx = int(settings["monitor"])
+                    nx, ny, mw, mh = get_cursor_state(mon_idx)
+                except Exception:
+                    continue
+                key = (round(nx, 4), round(ny, 4), mon_idx)
+                idle_ticks += 1
+                if key == last_sent and idle_ticks < 20:
+                    continue
+                idle_ticks = 0
+                last_sent = key
+                async with send_lock:
+                    await websocket.send_json({"type": "cursor", "nx": nx, "ny": ny, "mw": mw, "mh": mh})
 
         async def receiver() -> None:
             nonlocal in_flight
@@ -1499,7 +1649,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                 if "monitor" in msg:
                     settings["monitor"] = int(msg["monitor"])
                 if "fps" in msg:
-                    settings["fps"] = max(1, min(30, int(msg["fps"])))
+                    settings["fps"] = max(1, min(60, int(msg["fps"])))
                 if "quality" in msg:
                     settings["quality"] = max(22, min(90, int(msg["quality"])))
                 if "width" in msg:
@@ -1512,73 +1662,117 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     settings["cy"] = max(0.0, min(1.0, float(msg["cy"])))
                 if "follow_cursor" in msg:
                     settings["follow_cursor"] = bool(msg["follow_cursor"])
+                if "draw_cursor" in msg:
+                    settings["draw_cursor"] = bool(msg["draw_cursor"])
+                if "cursor_sync" in msg:
+                    settings["cursor_sync"] = bool(msg["cursor_sync"])
 
         recv_task = asyncio.create_task(receiver())
+        cursor_task = asyncio.create_task(cursor_sync())
+
+        def _grab_snapshot() -> dict[str, Any]:
+            zoomed = settings["zoom"] > 1.02
+            return {
+                "monitor_index": settings["monitor"],
+                "zoom": settings["zoom"] if zoomed else 1.0,
+                "cx": settings["cx"] if zoomed else 0.5,
+                "cy": settings["cy"] if zoomed else 0.5,
+                "follow_cursor": settings["follow_cursor"] and zoomed,
+            }
+
+        def _grab_at(not_before: float, params: dict[str, Any]):
+            # Runs in a worker thread: wait for the frame slot, then capture.
+            delay = not_before - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            return grab_screen_raw(**params)
+
+        # Two-stage pipeline: while frame N is encoded and sent, frame N+1 is
+        # already being captured in another thread. GDI capture (~20 ms) is the
+        # slowest step, so overlapping it roughly doubles the achievable FPS.
+        pending: asyncio.Task[Any] | None = None
+        prev_signature: bytes | None = None
+        last_sent_at = 0.0
+        settings_key: tuple[Any, ...] | None = None
         try:
             while True:
-                if settings["active"]:
-                    if settings["use_ack"] and in_flight >= max_in_flight:
-                        window_open.clear()
-                        try:
-                            await asyncio.wait_for(window_open.wait(), timeout=0.9)
-                        except asyncio.TimeoutError:
-                            in_flight = 0
-                            window_open.set()
-                    loop = asyncio.get_running_loop()
-                    t0 = loop.time()
-                    eff_q = max(24, int(round(settings["quality"] * (0.72 + 0.28 * adaptive_scale))))
-                    eff_w = max(640, int(round(settings["width"] * (0.78 + 0.22 * adaptive_scale))))
+                if not settings["active"]:
+                    if pending is not None:
+                        pending.cancel()
+                        pending = None
+                    prev_signature = None
+                    await asyncio.sleep(0.15)
+                    continue
+
+                if pending is None:
+                    pending = asyncio.create_task(asyncio.to_thread(_grab_at, 0.0, _grab_snapshot()))
+                try:
+                    grab = await pending
+                except ScreenCaptureError as exc:
+                    pending = None
+                    await websocket.send_json({"type": "status", "error": str(exc)})
+                    await asyncio.sleep(1.0)
+                    continue
+
+                interval = 1.0 / settings["fps"]
+                next_at = max(time.monotonic(), grab.ts + interval)
+                pending = asyncio.create_task(asyncio.to_thread(_grab_at, next_at, _grab_snapshot()))
+
+                if settings["use_ack"] and in_flight >= max_in_flight:
+                    window_open.clear()
                     try:
-                        if settings["zoom"] > 1.02:
-                            frame, roi = await asyncio.to_thread(
-                                capture_screen_frame,
-                                settings["monitor"],
-                                eff_q,
-                                eff_w,
-                                settings["zoom"],
-                                settings["cx"],
-                                settings["cy"],
-                                settings["follow_cursor"],
-                            )
-                        else:
-                            frame = await asyncio.to_thread(
-                                capture_screen_jpeg,
-                                settings["monitor"],
-                                eff_q,
-                                eff_w,
-                            )
-                            roi = {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0, "cx": 0.5, "cy": 0.5}
+                        await asyncio.wait_for(window_open.wait(), timeout=0.14)
+                    except asyncio.TimeoutError:
+                        in_flight = 0
+                        window_open.set()
 
-                        if any(abs(roi.get(k, 0.0) - last_roi.get(k, 0.0)) > 0.004 for k in ("left", "top", "w", "h", "zoom")):
-                            last_roi = dict(roi)
-                            await websocket.send_json({"type": "roi", **roi})
+                eff_q = max(24, int(round(settings["quality"] * (0.72 + 0.28 * adaptive_scale))))
+                eff_w = max(640, int(round(settings["width"] * (0.78 + 0.22 * adaptive_scale))))
+                key = (eff_q, eff_w, settings["monitor"], settings["draw_cursor"])
+                now = time.monotonic()
+                # Skip unchanged frames, but refresh at least every 1.5 s and after any setting change.
+                force = key != settings_key or now - last_sent_at > 1.5
+                settings_key = key
+                frame, signature = await asyncio.to_thread(
+                    encode_screen_grab,
+                    grab,
+                    eff_q,
+                    eff_w,
+                    settings["draw_cursor"],
+                    None if force else prev_signature,
+                )
+                prev_signature = signature
+                if frame is None:
+                    continue
 
-                        if settings["use_ack"]:
-                            in_flight += 1
-                            if in_flight >= max_in_flight:
-                                window_open.clear()
-                        t_send = loop.time()
-                        await websocket.send_bytes(frame)
-                        send_dt = loop.time() - t_send
-                        if send_dt > 0.07:
-                            adaptive_scale = max(0.35, adaptive_scale - 0.12)
-                        elif send_dt < 0.025 and adaptive_scale < 1.0:
-                            adaptive_scale = min(1.0, adaptive_scale + 0.06)
+                roi = grab.roi
+                if any(abs(roi.get(k, 0.0) - last_roi.get(k, 0.0)) > 0.004 for k in ("left", "top", "w", "h", "zoom")):
+                    last_roi = dict(roi)
+                    async with send_lock:
+                        await websocket.send_json({"type": "roi", **roi})
 
-                        remaining = (1.0 / settings["fps"]) - (loop.time() - t0)
-                        if remaining > 0.004:
-                            await asyncio.sleep(remaining)
-                    except ScreenCaptureError as exc:
-                        await websocket.send_json({"type": "status", "error": str(exc)})
-                        await asyncio.sleep(1.0)
-                else:
-                    await asyncio.sleep(0.2)
+                if settings["use_ack"]:
+                    in_flight += 1
+                    if in_flight >= max_in_flight:
+                        window_open.clear()
+                t_send = time.monotonic()
+                async with send_lock:
+                    await websocket.send_bytes(frame)
+                last_sent_at = time.monotonic()
+                send_dt = last_sent_at - t_send
+                if send_dt > 0.07:
+                    adaptive_scale = max(0.35, adaptive_scale - 0.12)
+                elif send_dt < 0.025 and adaptive_scale < 1.0:
+                    adaptive_scale = min(1.0, adaptive_scale + 0.06)
         except WebSocketDisconnect:
             pass
         except Exception:
             pass
         finally:
+            if pending is not None:
+                pending.cancel()
             recv_task.cancel()
+            cursor_task.cancel()
 
     @app.websocket("/ws/audio-in")
     async def ws_audio_in(websocket: WebSocket) -> None:

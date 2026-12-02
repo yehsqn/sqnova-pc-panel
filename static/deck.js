@@ -5,9 +5,10 @@
   const deckState = {
     initialized: false,
     editing: false,
-    deck: { active_page: "desk", pages: [] },
+    viewAllPlugins: false,
+    categoryFilter: "all",
+    deck: { active_page: "kokpit", pages: [] },
     catalog: [],
-    templates: [],
     notes: "",
     todos: [],
     macros: [],
@@ -163,14 +164,121 @@
   });
 
   // ---- Data Loaders ----
+  const ALL_PHONEBOX_PAGES = [
+    {
+      id: "kokpit",
+      name: "🏠 Kokpit",
+      widgets: [
+        { id: "pb-clock-hero", type: "clock_hero", colSpan: 2 },
+        { id: "pb-weather", type: "weather", colSpan: 1 },
+        { id: "pb-cpu-ram", type: "cpu_ram", colSpan: 1 },
+        { id: "pb-sys-gauges", type: "system_gauges", colSpan: 2 },
+        { id: "pb-now-playing", type: "now_playing", colSpan: 2 },
+        { id: "pb-vol-knob", type: "volume_knob", colSpan: 1 },
+        { id: "pb-master-audio", type: "master_audio", colSpan: 1 },
+        { id: "pb-macro-pad", type: "macro_pad", colSpan: 2 },
+        { id: "pb-quick-power", type: "quick_power", colSpan: 1 },
+        { id: "pb-power-plan", type: "power_plan", colSpan: 1 },
+      ],
+    },
+    {
+      id: "saat_hava",
+      name: "🕒 Saat & Hava",
+      widgets: [
+        { id: "pb-clock", type: "clock", colSpan: 1 },
+        { id: "pb-analog", type: "analog_clock", colSpan: 1 },
+        { id: "pb-word-clock", type: "word_clock", colSpan: 1 },
+        { id: "pb-world-clocks", type: "world_clocks", colSpan: 2 },
+        { id: "pb-calendar", type: "calendar_month", colSpan: 2 },
+        { id: "pb-forecast", type: "forecast_weather", colSpan: 2 },
+      ],
+    },
+    {
+      id: "sistem_ai",
+      name: "💻 Sistem & AI",
+      widgets: [
+        { id: "pb-sys-charts", type: "system_charts", colSpan: 2 },
+        { id: "pb-gpu-ping", type: "gpu_ping", colSpan: 1 },
+        { id: "pb-network", type: "network", colSpan: 1 },
+        { id: "pb-top-procs", type: "top_processes", colSpan: 2 },
+        { id: "pb-ai-sessions", type: "ai_sessions", colSpan: 2 },
+        { id: "pb-markets", type: "markets_crypto", colSpan: 2 },
+        { id: "pb-hacker-news", type: "hacker_news", colSpan: 2 },
+      ],
+    },
+    {
+      id: "odak_not",
+      name: "🎯 Odak & Not",
+      widgets: [
+        { id: "pb-pomodoro", type: "pomodoro", colSpan: 1 },
+        { id: "pb-quick-timer", type: "quick_timer", colSpan: 1 },
+        { id: "pb-stopwatch", type: "stopwatch_counter", colSpan: 1 },
+        { id: "pb-daily-prog", type: "daily_progress", colSpan: 1 },
+        { id: "pb-breathing", type: "breathing_calm", colSpan: 1 },
+        { id: "pb-quote", type: "daily_quote", colSpan: 1 },
+        { id: "pb-notes", type: "notes", colSpan: 2 },
+        { id: "pb-checklist", type: "checklist", colSpan: 2 },
+      ],
+    },
+    {
+      id: "ses_yayin",
+      name: "🎛️ Ses & Yayın",
+      widgets: [
+        { id: "pb-app-mixer", type: "app_mixer", colSpan: 2 },
+        { id: "pb-on-air", type: "on_air_banner", colSpan: 2 },
+        { id: "pb-obs-deck", type: "obs_deck", colSpan: 2 },
+        { id: "pb-webhooks", type: "webhooks", colSpan: 2 },
+        { id: "pb-docker", type: "docker", colSpan: 2 },
+        { id: "pb-home-ast", type: "home_assistant", colSpan: 2 },
+      ],
+    },
+  ];
+
+  function countInstalledPluginTypes() {
+    const installed = new Set();
+    (deckState.deck.pages || []).forEach((pg) => {
+      (pg.widgets || []).forEach((w) => installed.add(w.type));
+    });
+    return installed;
+  }
+
+  function ensureAllPhoneBoxPlugins() {
+    const manualEdit = (() => {
+      try {
+        return localStorage.getItem("sqnova_pb_manual_v2") === "1";
+      } catch (_) {
+        return false;
+      }
+    })();
+    const catalogTypes = deckState.catalog.map((c) => c.type);
+    const installed = countInstalledPluginTypes();
+    const missing = catalogTypes.filter((t) => !installed.has(t));
+    if (!manualEdit && (missing.length > 0 || !(deckState.deck.pages || []).length)) {
+      deckState.deck = {
+        active_page: "kokpit",
+        pages: ALL_PHONEBOX_PAGES.map((pg) => ({
+          id: pg.id,
+          name: pg.name,
+          widgets: pg.widgets.map((w) => ({ ...w })),
+        })),
+      };
+      saveDeckLayout();
+    }
+    const badge = $("deck-plugin-count");
+    if (badge) {
+      const total = catalogTypes.length || 37;
+      badge.textContent = `${total} PhoneBox Eklentisi Entegre`;
+    }
+  }
+
   async function loadDeckBundle() {
     try {
       const data = await api("/api/deck");
       deckState.deck = data.deck || deckState.deck;
       deckState.catalog = data.catalog || [];
-      deckState.templates = data.templates || [];
       deckState.notes = data.notes || "";
       deckState.todos = Array.isArray(data.todos) ? data.todos : [];
+      ensureAllPhoneBoxPlugins();
       renderDeckPageTabs();
       renderDeckGrid();
     } catch (_) {}
@@ -292,7 +400,24 @@
     return pages.find((p) => p.id === deckState.deck.active_page) || pages[0] || null;
   }
 
+  function getAllCatalogWidgets(category = "all") {
+    const fallbackAll = ALL_PHONEBOX_PAGES.flatMap((pg) => pg.widgets);
+    const items = (deckState.catalog && deckState.catalog.length)
+      ? deckState.catalog.map((c) => ({
+          id: `pb-all-${c.type}`,
+          type: c.type,
+          colSpan: Number(c.defaultSpan) || 1,
+          category: c.category || "",
+        }))
+      : fallbackAll.map((w) => ({ ...w, category: "" }));
+    if (!category || category === "all") return items;
+    return items.filter((it) => it.category === category);
+  }
+
   function getActivePageWidgets() {
+    if (deckState.viewAllPlugins) {
+      return getAllCatalogWidgets(deckState.categoryFilter);
+    }
     const page = getActivePage();
     return page && Array.isArray(page.widgets) ? page.widgets : [];
   }
@@ -352,9 +477,10 @@
       });
       if (p && p.state) p.state.muted = !!res.muted;
       if (res.mic) deckState.micState = res.mic;
-      if (res.master && $("vol-label")) {
-        $("vol-label").textContent = res.master.muted ? `${res.master.volume}% (Sessiz)` : `${res.master.volume}%`;
-        $("mute-btn").textContent = res.master.muted ? "🔊 Sesi Aç" : "🔇 Sessiz";
+      const volLbl = $("vol-label") || $("vol-pct");
+      if (res.master && volLbl) {
+        volLbl.textContent = res.master.muted ? `${res.master.volume}% (Sessiz)` : `${res.master.volume}%`;
+        if ($("mute-btn")) $("mute-btn").textContent = res.master.muted ? "🔊 Sesi Aç" : "🔇 Sessiz";
       }
       syncMicAndPanicButtons();
       updateMasterAudioWidgets();
@@ -555,7 +681,13 @@
 
   // ---- Deck Page Tabs, Dots, Overview & Visual Layout Editor ----
   async function switchDeckPage(pageId) {
-    if (!pageId || pageId === deckState.deck.active_page) return;
+    if (!pageId) return;
+    deckState.viewAllPlugins = false;
+    if (pageId === deckState.deck.active_page) {
+      renderDeckPageTabs();
+      renderDeckGrid();
+      return;
+    }
     deckState.deck.active_page = pageId;
     renderDeckPageTabs();
     renderDeckGrid();
@@ -571,7 +703,7 @@
       wrap.innerHTML = pages
         .map(
           (pg) =>
-            `<button class="deck-page-tab ${pg.id === activeId ? "active" : ""}" data-deck-page="${esc(pg.id)}" type="button">${esc(pg.name)}</button>`
+            `<button class="deck-page-tab ${!deckState.viewAllPlugins && pg.id === activeId ? "active" : ""}" data-deck-page="${esc(pg.id)}" type="button">${esc(pg.name)}</button>`
         )
         .join("");
 
@@ -580,12 +712,21 @@
       });
     }
 
+    const allBtn = $("deck-all-btn");
+    if (allBtn) {
+      allBtn.classList.toggle("btn-primary", deckState.viewAllPlugins);
+    }
+    const catBar = $("deck-cat-bar");
+    if (catBar) {
+      catBar.classList.toggle("hidden", !deckState.viewAllPlugins);
+    }
+
     const dotsWrap = $("deck-page-dots");
     if (dotsWrap) {
       dotsWrap.innerHTML = pages
         .map(
           (pg) =>
-            `<button class="deck-dot ${pg.id === activeId ? "active" : ""}" data-deck-dot="${esc(pg.id)}" title="${esc(pg.name)}" type="button"></button>`
+            `<button class="deck-dot ${!deckState.viewAllPlugins && pg.id === activeId ? "active" : ""}" data-deck-dot="${esc(pg.id)}" title="${esc(pg.name)}" type="button"></button>`
         )
         .join("");
       dotsWrap.querySelectorAll("[data-deck-dot]").forEach((dot) => {
@@ -594,7 +735,7 @@
     }
 
     const editBar = $("deck-edit-bar");
-    if (editBar) editBar.classList.toggle("hidden", !deckState.editing);
+    if (editBar) editBar.classList.toggle("hidden", !deckState.editing || deckState.viewAllPlugins);
     const editBtn = $("deck-edit-btn");
     if (editBtn) {
       editBtn.classList.toggle("btn-primary", deckState.editing);
@@ -895,6 +1036,7 @@
         const idx = Number(btn.dataset.wDel);
         const page = getActivePage();
         if (!page) return;
+        try { localStorage.setItem("sqnova_pb_manual_v2", "1"); } catch (_) {}
         page.widgets.splice(idx, 1);
         renderDeckGrid();
         saveDeckLayout();
@@ -1513,7 +1655,7 @@
       const gpuPct = g && g.available ? Number(g.util_percent) || 0 : 0;
       const diskPct = sys.disks && sys.disks[0] ? Number(sys.disks[0].percent) || 0 : 0;
       el.innerHTML = [
-        buildGaugeCard("CPU", cpu, `${sys.cpu.count_logical || "?"} çekirdek`, "#38bdf8"),
+        buildGaugeCard("CPU", cpu, `${sys.cpu.cores || sys.cpu.count_logical || "?"} çekirdek`, "#38bdf8"),
         buildGaugeCard("RAM", ram, `${sys.memory.used_gb}/${sys.memory.total_gb} GB`, "#818cf8"),
         buildGaugeCard("GPU", gpuPct, g && g.available ? `${g.temp_c}°C • ${g.power_w ?? "-"}W` : "Yok", "#22c55e"),
         buildGaugeCard(sys.disks && sys.disks[0] ? "Disk" : "Ping", sys.disks && sys.disks[0] ? diskPct : Math.min(100, (pg && pg.ms) || 0), pg && pg.ok && pg.ms !== null ? `Ping ${pg.ms} ms` : `${diskPct}% dolu`, "#f59e0b"),
@@ -2168,6 +2310,7 @@
       btn.addEventListener("click", async () => {
         const page = getActivePage();
         if (!page) return;
+        try { localStorage.setItem("sqnova_pb_manual_v2", "1"); } catch (_) {}
         page.widgets.push({
           id: `w-${btn.dataset.addWidget}-${Date.now().toString(36)}`,
           type: btn.dataset.addWidget,
@@ -2177,47 +2320,10 @@
         renderDeckGrid();
         await saveDeckLayout();
         await loadIntegrationsData();
-        toast("Widget eklendi");
+        toast("Eklenti sayfaya eklendi");
       });
     });
     openModal("deck-widget-modal");
-  }
-
-  function openTemplatesModal() {
-    const wrap = $("deck-template-list");
-    if (!wrap) return;
-    wrap.innerHTML = deckState.templates
-      .map(
-        (t) => `
-      <div class="list-item" style="margin-bottom:8px;">
-        <div class="list-item-main">
-          <div class="list-item-title">${esc(t.name)} <span class="muted" style="font-size:0.72rem;">(${t.page_count} sayfa)</span></div>
-          <div class="list-item-sub">${esc(t.description)}</div>
-        </div>
-        <button class="btn btn-primary btn-sm" data-apply-tpl="${esc(t.id)}" type="button">Uygula</button>
-      </div>`
-      )
-      .join("");
-
-    wrap.querySelectorAll("[data-apply-tpl]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          const res = await api("/api/deck/template", {
-            method: "POST",
-            body: JSON.stringify({ template_id: btn.dataset.applyTpl }),
-          });
-          deckState.deck = res.deck;
-          closeModal("deck-template-modal");
-          renderDeckPageTabs();
-          renderDeckGrid();
-          await loadIntegrationsData();
-          toast("Şablon uygulandı");
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
-    });
-    openModal("deck-template-modal");
   }
 
   async function openIntegrationsModal() {
@@ -2252,6 +2358,7 @@
     $("tools-macro-add-btn")?.addEventListener("click", () => openMacroEditor(null));
 
     $("deck-edit-btn")?.addEventListener("click", () => {
+      deckState.viewAllPlugins = false;
       deckState.editing = !deckState.editing;
       renderDeckPageTabs();
       renderDeckGrid();
@@ -2261,8 +2368,25 @@
       renderDeckPageTabs();
       renderDeckGrid();
     });
+    $("deck-all-btn")?.addEventListener("click", async () => {
+      deckState.viewAllPlugins = !deckState.viewAllPlugins;
+      if (deckState.viewAllPlugins) deckState.editing = false;
+      renderDeckPageTabs();
+      renderDeckGrid();
+      await loadIntegrationsData();
+    });
+    document.querySelectorAll("[data-deck-cat]").forEach((chip) => {
+      chip.addEventListener("click", async () => {
+        deckState.categoryFilter = chip.dataset.deckCat || "all";
+        deckState.viewAllPlugins = true;
+        deckState.editing = false;
+        document.querySelectorAll("[data-deck-cat]").forEach((c) => c.classList.toggle("active", c === chip));
+        renderDeckPageTabs();
+        renderDeckGrid();
+        await loadIntegrationsData();
+      });
+    });
     $("deck-widget-add-btn")?.addEventListener("click", openWidgetCatalogModal);
-    $("deck-templates-btn")?.addEventListener("click", openTemplatesModal);
     $("deck-integrations-btn")?.addEventListener("click", openIntegrationsModal);
     $("deck-overview-btn")?.addEventListener("click", openDeckOverviewModal);
 
@@ -2325,6 +2449,7 @@
       }
       const page = getActivePage();
       if (!page) return;
+      try { localStorage.setItem("sqnova_pb_manual_v2", "1"); } catch (_) {}
       deckState.deck.pages = deckState.deck.pages.filter((p) => p.id !== page.id);
       deckState.deck.active_page = deckState.deck.pages[0].id;
       renderDeckPageTabs();

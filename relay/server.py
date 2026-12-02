@@ -62,10 +62,30 @@ def _is_blocked_local_path(path: str) -> bool:
     return norm == "/qr" or norm.startswith("/api/local/") or norm == "/api/local"
 
 
+# Client-IP headers a visitor could forge. They are never passed on to the PC;
+# the relay sets x-forwarded-for itself from a value it can trust.
+_CLIENT_IP_HEADERS = {
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+}
+
+
 def _client_ip_from_headers(headers: Any, direct: str) -> str:
+    """Return the visitor IP as seen by Render's edge proxy.
+
+    Render appends the real peer address to the END of X-Forwarded-For, while
+    anything the visitor sent is kept at the front. Only the rightmost entry
+    is trustworthy, so taking the first one would let a client pick its own
+    IP and dodge the PC's per-IP PIN rate limit.
+    """
     xff = (headers.get("x-forwarded-for") or "").strip()
     if xff:
-        return xff.split(",", 1)[0].strip() or direct
+        return xff.rsplit(",", 1)[-1].strip() or direct
     return direct
 
 
@@ -257,7 +277,7 @@ def create_relay_app(relay_secret: str | None = None) -> FastAPI:
         headers_list = [
             [k, v]
             for k, v in request.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
+            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() not in _CLIENT_IP_HEADERS
         ]
         direct_ip = request.client.host if request.client else "unknown"
         headers_list.append(["x-forwarded-for", _client_ip_from_headers(request.headers, direct_ip)])

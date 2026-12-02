@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 from ctypes import wintypes
 import io
 import threading
@@ -10,6 +11,7 @@ import time
 from typing import Any
 
 import mss
+import numpy as np
 from mss.exception import ScreenShotError
 from PIL import Image, ImageDraw, ImageGrab
 
@@ -271,6 +273,217 @@ def _draw_cursor_on_image(img: Image.Image, mon: dict[str, Any], left: int, top:
     draw.polygon(poly, fill=(255, 255, 255), outline=(15, 23, 42))
 
 
+_MON_CACHE: dict[str, Any] = {"ts": 0.0, "mons": []}
+
+
+def _cached_monitors() -> list[dict[str, int]]:
+    now = time.monotonic()
+    if now - _MON_CACHE["ts"] < 4.0 and _MON_CACHE["mons"]:
+        return _MON_CACHE["mons"]
+    try:
+        mons = [dict(m) for m in _get_mss().monitors]
+        _MON_CACHE["mons"] = mons
+        _MON_CACHE["ts"] = now
+        return mons
+    except Exception:
+        return _MON_CACHE["mons"]
+
+
+class _DxgiGrabber:
+    """GPU Desktop Duplication capture via dxcam (~2 ms/frame vs ~20-60 ms for GDI/mss).
+
+    Optional: if dxcam is missing, the output can't be matched, or DXGI fails
+    (secure desktop / UAC prompt, display change, RDP), grab() returns None and
+    the caller falls back to mss. After a failure DXGI is retried after a pause.
+    """
+
+    RETRY_AFTER = 5.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cams: dict[tuple[int, int], Any] = {}  # (left, top) of output -> camera
+        self._disabled_until = 0.0
+        self._unavailable = False
+
+    def _camera_for(self, mon: dict[str, Any]) -> Any:
+        key = (int(mon["left"]), int(mon["top"]))
+        cam = self._cams.get(key)
+        if cam is not None:
+            return cam
+        import dxcam  # optional dependency
+
+        for dev_idx, outputs in enumerate(self._outputs_by_device(dxcam)):
+            for out_idx in range(outputs):
+                cam = dxcam.create(
+                    device_idx=dev_idx, output_idx=out_idx, output_color="BGRA", processor_backend="numpy"
+                )
+                rect = cam._output.desc.DesktopCoordinates
+                self._cams[(int(rect.left), int(rect.top))] = cam
+        cam = self._cams.get(key)
+        if cam is None:
+            raise LookupError("DXGI output not found for monitor")
+        return cam
+
+    @staticmethod
+    def _outputs_by_device(dxcam: Any) -> list[int]:
+        info = dxcam.output_info()
+        counts: dict[int, int] = {}
+        for line in info.splitlines():
+            if line.startswith("Device[") and "Output[" in line:
+                dev = int(line.split("Device[", 1)[1].split("]", 1)[0])
+                counts[dev] = counts.get(dev, 0) + 1
+        return [counts[d] for d in sorted(counts)] or [1]
+
+    def grab(self, mon: dict[str, Any], region: tuple[int, int, int, int]) -> Any:
+        if self._unavailable or time.monotonic() < self._disabled_until:
+            return None
+        with self._lock:
+            try:
+                cam = self._camera_for(mon)
+                # Always grab the whole output (dxcam's cached-frame path ignores
+                # regions) and crop the zoom window here; slicing is nearly free.
+                frame = cam.grab(new_frame_only=False)
+                if frame is None:
+                    return None
+                l, t, r, b = region
+                return np.ascontiguousarray(frame[t:b, l:r])
+            except ImportError:
+                self._unavailable = True
+            except Exception:
+                for cam in self._cams.values():
+                    try:
+                        cam.release()
+                    except Exception:
+                        pass
+                self._cams.clear()
+                self._disabled_until = time.monotonic() + self.RETRY_AFTER
+        return None
+
+
+_DXGI = _DxgiGrabber()
+
+
+class RawGrab:
+    """One captured (not yet encoded) frame plus the geometry needed to encode it."""
+
+    __slots__ = ("bgra", "img", "width", "height", "mon", "left", "top", "crop_w", "crop_h", "roi", "ts")
+
+    def __init__(self, **kw: Any) -> None:
+        for k in self.__slots__:
+            setattr(self, k, kw.get(k))
+
+
+def grab_screen_raw(
+    monitor_index: int = 1,
+    zoom: float = 1.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+    follow_cursor: bool = False,
+) -> RawGrab:
+    """Capture pixels only (the slow GDI part). Encoding happens separately so the
+    stream can grab frame N+1 while frame N is still being encoded and sent."""
+    ts = time.monotonic()
+    sct = _get_mss()
+    idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+    if idx >= len(sct.monitors):
+        idx = 0
+    mon = sct.monitors[idx]
+
+    if follow_cursor and zoom > 1.02:
+        cx, cy = get_cursor_normalized(idx)
+
+    left, top, right, bottom, roi = compute_zoom_roi(mon["width"], mon["height"], zoom=zoom, cx=cx, cy=cy)
+    crop_w = max(1, right - left)
+    crop_h = max(1, bottom - top)
+    grab_rect = (
+        {"left": mon["left"] + left, "top": mon["top"] + top, "width": crop_w, "height": crop_h}
+        if roi["zoom"] > 1.02
+        else mon
+    )
+    geo = {"mon": mon, "left": left, "top": top, "crop_w": crop_w, "crop_h": crop_h, "roi": roi, "ts": ts}
+
+    if idx >= 1:
+        arr = _DXGI.grab(mon, (left, top, left + crop_w, top + crop_h))
+        if arr is not None:
+            return RawGrab(bgra=arr, img=None, width=arr.shape[1], height=arr.shape[0], **geo)
+
+    try:
+        raw = sct.grab(grab_rect)
+        return RawGrab(bgra=raw.bgra, img=None, width=raw.width, height=raw.height, **geo)
+    except ScreenShotError:
+        _get_mss(reset=True)
+        try:
+            bbox = (
+                grab_rect["left"],
+                grab_rect["top"],
+                grab_rect["left"] + grab_rect["width"],
+                grab_rect["top"] + grab_rect["height"],
+            )
+            img = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+            return RawGrab(bgra=None, img=img, width=img.width, height=img.height, **geo)
+        except Exception as exc:
+            raise ScreenCaptureError(
+                "Ekran görüntüsü alınamıyor (bilgisayar kilitli veya masaüstü oturumu kapalı olabilir)."
+            ) from exc
+
+
+def _downscale(grab: RawGrab, quality: int, max_width: int) -> Image.Image:
+    """Turn raw BGRA into an RGB image no wider than max_width, as cheaply as the quality allows.
+
+    Integer-factor shrinking happens on the raw buffer (numpy stride for low
+    quality, PIL box-reduce for sharper text), so only a small image is left
+    for the final bilinear resize. This is ~3x faster than resizing full-res.
+    """
+    target_w = max_width if max_width > 0 else grab.width
+    if grab.img is not None:
+        img = grab.img
+    else:
+        step = grab.width // target_w if target_w < grab.width else 1
+        if step >= 2 and quality < 50:
+            arr = np.frombuffer(grab.bgra, dtype=np.uint8).reshape(grab.height, grab.width, 4)
+            img = Image.fromarray(np.ascontiguousarray(arr[::step, ::step, 2::-1]))
+        else:
+            img = Image.frombuffer("RGB", (grab.width, grab.height), grab.bgra, "raw", "BGRX", 0, 1)
+            if step >= 2:
+                img = img.reduce(step)
+    if img.width > target_w:
+        size = (target_w, max(1, int(img.height * target_w / img.width)))
+        resample = Image.Resampling.NEAREST if quality <= 30 else Image.Resampling.BILINEAR
+        img = img.resize(size, resample)
+    return img
+
+
+def encode_screen_grab(
+    grab: RawGrab,
+    quality: int = 60,
+    max_width: int = 1280,
+    draw_cursor: bool = True,
+    prev_signature: bytes | None = None,
+) -> tuple[bytes | None, bytes]:
+    """Encode a RawGrab as JPEG. Returns (None, signature) when the picture is
+    identical to prev_signature, so unchanged screens cost no bandwidth."""
+    img = _downscale(grab, quality, max_width)
+
+    sample = np.asarray(img)[::8, ::8, 1]
+    sig_parts = [sample.tobytes(), f"{img.width}x{img.height}q{quality}".encode()]
+    if draw_cursor:
+        pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            sig_parts.append(f"{pt.x},{pt.y}".encode())
+    signature = hashlib.blake2b(b"|".join(sig_parts), digest_size=16).digest()
+    if prev_signature is not None and signature == prev_signature:
+        return None, signature
+
+    if draw_cursor:
+        if img is grab.img:
+            img = img.copy()
+        _draw_cursor_on_image(img, grab.mon, grab.left, grab.top, grab.crop_w, grab.crop_h)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling=2)
+    return buf.getvalue(), signature
+
+
 def capture_screen_frame(
     monitor_index: int = 1,
     quality: int = 60,
@@ -282,49 +495,10 @@ def capture_screen_frame(
     draw_cursor: bool = True,
 ) -> tuple[bytes, dict[str, float]]:
     """Capture monitor, apply native HD ROI crop if zoomed, resize, overlay cursor, and encode JPEG."""
-    img: Image.Image | None = None
-    sct = _get_mss()
-    idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
-    if idx >= len(sct.monitors):
-        idx = 0
-    mon = sct.monitors[idx]
-    try:
-        raw = sct.grab(mon)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except ScreenShotError:
-        _get_mss(reset=True)
-        try:
-            bbox = (
-                mon["left"],
-                mon["top"],
-                mon["left"] + mon["width"],
-                mon["top"] + mon["height"],
-            )
-            img = ImageGrab.grab(bbox=bbox, all_screens=True)
-        except Exception as exc:
-            raise ScreenCaptureError(
-                "Ekran görüntüsü alınamıyor (bilgisayar kilitli veya masaüstü oturumu kapalı olabilir)."
-            ) from exc
-
-    if follow_cursor and zoom > 1.02:
-        cx, cy = get_cursor_normalized(idx)
-
-    left, top, right, bottom, roi = compute_zoom_roi(img.width, img.height, zoom=zoom, cx=cx, cy=cy)
-    crop_w = max(1, right - left)
-    crop_h = max(1, bottom - top)
-    if roi["zoom"] > 1.02:
-        img = img.crop((left, top, right, bottom))
-
-    if max_width > 0 and img.width > max_width:
-        ratio = max_width / img.width
-        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
-
-    if draw_cursor:
-        _draw_cursor_on_image(img, mon, left, top, crop_w, crop_h)
-
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling="4:2:0")
-    return buf.getvalue(), roi
+    grab = grab_screen_raw(monitor_index, zoom, cx, cy, follow_cursor)
+    data, _ = encode_screen_grab(grab, quality, max_width, draw_cursor)
+    assert data is not None
+    return data, grab.roi
 
 
 def capture_screen_jpeg(
@@ -335,6 +509,7 @@ def capture_screen_jpeg(
     cx: float = 0.5,
     cy: float = 0.5,
     follow_cursor: bool = False,
+    draw_cursor: bool = True,
 ) -> bytes:
     """Capture the requested monitor (optional HD ROI zoom) and encode as a compact JPEG."""
     data, _ = capture_screen_frame(
@@ -345,15 +520,111 @@ def capture_screen_jpeg(
         cx=cx,
         cy=cy,
         follow_cursor=follow_cursor,
+        draw_cursor=draw_cursor,
     )
     return data
 
 
+def get_cursor_state(monitor_index: int = 1) -> tuple[float, float, int, int]:
+    """Return (nx, ny, monitor_width, monitor_height) using cached bounds for sub-ms cursor sync."""
+    pt = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return 0.5, 0.5, 1920, 1080
+    mons = _cached_monitors()
+    if not mons:
+        return 0.5, 0.5, 1920, 1080
+    idx = monitor_index if 0 <= monitor_index < len(mons) else 1
+    if idx >= len(mons):
+        idx = 0
+    mon = mons[idx]
+    mw = max(1, int(mon["width"]))
+    mh = max(1, int(mon["height"]))
+    nx = max(0.0, min(1.0, float((pt.x - mon["left"]) / max(1, mw - 1))))
+    ny = max(0.0, min(1.0, float((pt.y - mon["top"]) / max(1, mh - 1))))
+    return nx, ny, mw, mh
+
+
+def sample_screen_ambient_hex(monitor_index: int = 1) -> str:
+    """Sample dominant vibrant screen color as #RRGGBB for hardware Ambilight RGB sync."""
+    try:
+        sct = _get_mss()
+        idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+        if idx >= len(sct.monitors):
+            idx = 0
+        raw = sct.grab(sct.monitors[idx])
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").resize(
+            (24, 14), Image.Resampling.NEAREST
+        )
+        r_sum = g_sum = b_sum = w_sum = 0.0
+        for r, g, b in img.getdata():
+            mx = max(r, g, b)
+            mn = min(r, g, b)
+            sat = (mx - mn) / 255.0
+            lum = mx / 255.0
+            weight = 0.25 + sat * 2.4 + lum * 0.35
+            r_sum += r * weight
+            g_sum += g * weight
+            b_sum += b * weight
+            w_sum += weight
+        if w_sum <= 0:
+            return "#00f5a0"
+        rr = max(0, min(255, int(round(r_sum / w_sum))))
+        gg = max(0, min(255, int(round(g_sum / w_sum))))
+        bb = max(0, min(255, int(round(b_sum / w_sum))))
+        # Boost dull grey averages slightly so keyboard/mouse LEDs look vivid
+        peak = max(rr, gg, bb, 1)
+        if peak < 140:
+            boost = min(2.0, 175.0 / peak)
+            rr = min(255, int(rr * boost))
+            gg = min(255, int(gg * boost))
+            bb = min(255, int(bb * boost))
+        return f"#{rr:02x}{gg:02x}{bb:02x}"
+    except Exception:
+        return "#00f5a0"
+
+
+class _CursorPoint(ctypes.Structure):
+    """Win32 POINT structure for instant non-accelerated cursor updates."""
+
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+_MOUSE_BTN_MAP = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
 def move_mouse_relative(dx: int, dy: int) -> None:
-    """Move cursor relative to current position (ideal for phone touchpad)."""
+    """Move cursor 1:1 relative to current position without Windows pointer-precision dampening."""
+    idx = int(dx)
+    idy = int(dy)
+    if idx == 0 and idy == 0:
+        return
+
+    user32_mod = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32_mod is not None:
+        try:
+            pt = _CursorPoint()
+            if user32_mod.GetCursorPos(ctypes.byref(pt)):
+                nx = int(pt.x) + idx
+                ny = int(pt.y) + idy
+                vx = int(user32_mod.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+                vy = int(user32_mod.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+                vw = int(user32_mod.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+                vh = int(user32_mod.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
+                if vw > 0 and vh > 0:
+                    nx = max(vx, min(vx + vw - 1, nx))
+                    ny = max(vy, min(vy + vh - 1, ny))
+                if user32_mod.SetCursorPos(nx, ny):
+                    return
+        except Exception:
+            pass
+
     inp = INPUT(
         type=INPUT_MOUSE,
-        _union=_INPUT_UNION(mi=MOUSEINPUT(dx=int(dx), dy=int(dy), mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)),
+        _union=_INPUT_UNION(mi=MOUSEINPUT(dx=idx, dy=idy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)),
     )
     _send_inputs([inp])
 
@@ -401,14 +672,16 @@ def move_mouse_normalized(nx: float, ny: float, monitor_index: int = 1) -> None:
     _send_inputs([inp])
 
 
+def mouse_button(button: str = "left", down: bool = True) -> None:
+    """Press or release a mouse button (enables smooth drag-and-drop and hold-to-drag)."""
+    down_flag, up_flag = _MOUSE_BTN_MAP.get(button, _MOUSE_BTN_MAP["left"])
+    flag = down_flag if down else up_flag
+    _send_inputs([INPUT(type=INPUT_MOUSE, _union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+
+
 def click_mouse(button: str = "left", double: bool = False) -> None:
     """Perform a left, right, or middle mouse click."""
-    btn_map = {
-        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    }
-    down_flag, up_flag = btn_map.get(button, btn_map["left"])
+    down_flag, up_flag = _MOUSE_BTN_MAP.get(button, _MOUSE_BTN_MAP["left"])
     clicks = 2 if double else 1
     for i in range(clicks):
         _send_inputs(

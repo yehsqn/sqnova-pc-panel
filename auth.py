@@ -8,7 +8,7 @@ import hmac
 import json
 import secrets
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, WebSocket, status
@@ -32,6 +32,14 @@ class AuthManager:
         self._failures: dict[str, RateLimitState] = defaultdict(RateLimitState)
         self.max_attempts = 5
         self.lockout_seconds = 60
+        # IP-independent ceiling: per-IP limits alone can be dodged by rotating
+        # addresses, so too many failures overall pause PIN logins for everyone.
+        # Existing sessions and QR pairing keep working during the pause.
+        self.global_max_failures = 30
+        self.global_window_seconds = 600
+        self.global_lockout_seconds = 300
+        self._global_failures: deque[float] = deque()
+        self._global_locked_until = 0.0
 
     def update_pin(self, new_pin: str) -> None:
         self._pin = str(new_pin)
@@ -68,6 +76,8 @@ class AuthManager:
     def verify_pin(self, client_ip: str, candidate_pin: str) -> tuple[bool, int]:
         """Verify PIN with rate limiting. Returns (ok, retry_after_seconds)."""
         now = time.time()
+        if self._global_locked_until > now:
+            return False, int(self._global_locked_until - now) + 1
         state = self._failures[client_ip]
         if state.locked_until > now:
             return False, int(state.locked_until - now) + 1
@@ -75,6 +85,14 @@ class AuthManager:
         if hmac.compare_digest(candidate_pin.strip(), self._pin):
             self._failures.pop(client_ip, None)
             return True, 0
+
+        self._global_failures.append(now)
+        while self._global_failures and self._global_failures[0] <= now - self.global_window_seconds:
+            self._global_failures.popleft()
+        if len(self._global_failures) >= self.global_max_failures:
+            self._global_failures.clear()
+            self._global_locked_until = now + self.global_lockout_seconds
+            return False, self.global_lockout_seconds
 
         state.attempts += 1
         if state.attempts >= self.max_attempts:

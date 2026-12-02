@@ -195,63 +195,65 @@ class RelayBridgeClient:
                             attempt = 0
                             self._emit_status("connected", self._relay_url, None)
 
-                            while not self._stop_event.is_set() and not stop_ev.is_set():
-                                recv_task = asyncio.create_task(agent_ws.recv())
-                                stop_task = asyncio.create_task(stop_ev.wait())
-                                done, pending = await asyncio.wait(
-                                    {recv_task, stop_task},
-                                    return_when=asyncio.FIRST_COMPLETED,
-                                )
-                                for p in pending:
-                                    p.cancel()
-                                if stop_task in done or stop_ev.is_set():
-                                    break
-                                raw = recv_task.result()
-                                msg = json.loads(raw)
-                                mtype = msg.get("t")
+                            stop_task = asyncio.create_task(stop_ev.wait())
+                            try:
+                                while not self._stop_event.is_set() and not stop_ev.is_set():
+                                    recv_task = asyncio.create_task(agent_ws.recv())
+                                    done, _ = await asyncio.wait(
+                                        {recv_task, stop_task},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    if stop_task in done or stop_ev.is_set():
+                                        recv_task.cancel()
+                                        break
+                                    raw = recv_task.result()
+                                    msg = json.loads(raw)
+                                    mtype = msg.get("t")
 
-                                if mtype == "http_req":
-                                    asyncio.create_task(
-                                        self._handle_http(agent_ws, send_lock, http_client, msg)
-                                    )
-                                elif mtype == "ws_open":
-                                    sid = msg["id"]
-                                    task = asyncio.create_task(
-                                        self._pump_local_ws(
-                                            sid,
-                                            msg.get("path", "/"),
-                                            msg.get("headers", []),
-                                            agent_ws,
-                                            send_lock,
-                                            local_sockets,
+                                    if mtype == "http_req":
+                                        asyncio.create_task(
+                                            self._handle_http(agent_ws, send_lock, http_client, msg)
                                         )
-                                    )
-                                    ws_tasks[sid] = task
-                                elif mtype == "ws_text":
-                                    lws = local_sockets.get(msg.get("id"))
-                                    if lws is not None:
-                                        try:
-                                            await lws.send(msg.get("data", ""))
-                                        except Exception:
-                                            pass
-                                elif mtype == "ws_bin":
-                                    lws = local_sockets.get(msg.get("id"))
-                                    if lws is not None:
-                                        try:
-                                            await lws.send(base64.b64decode(msg.get("data_b64", "")))
-                                        except Exception:
-                                            pass
-                                elif mtype == "ws_close":
-                                    sid = msg.get("id")
-                                    lws = local_sockets.pop(sid, None)
-                                    if lws is not None:
-                                        try:
-                                            await lws.close()
-                                        except Exception:
-                                            pass
-                                    t = ws_tasks.pop(sid, None)
-                                    if t is not None:
-                                        t.cancel()
+                                    elif mtype == "ws_open":
+                                        sid = msg["id"]
+                                        task = asyncio.create_task(
+                                            self._pump_local_ws(
+                                                sid,
+                                                msg.get("path", "/"),
+                                                msg.get("headers", []),
+                                                agent_ws,
+                                                send_lock,
+                                                local_sockets,
+                                            )
+                                        )
+                                        ws_tasks[sid] = task
+                                    elif mtype == "ws_text":
+                                        lws = local_sockets.get(msg.get("id"))
+                                        if lws is not None:
+                                            try:
+                                                await lws.send(msg.get("data", ""))
+                                            except Exception:
+                                                pass
+                                    elif mtype == "ws_bin":
+                                        lws = local_sockets.get(msg.get("id"))
+                                        if lws is not None:
+                                            try:
+                                                await lws.send(base64.b64decode(msg.get("data_b64", "")))
+                                            except Exception:
+                                                pass
+                                    elif mtype == "ws_close":
+                                        sid = msg.get("id")
+                                        lws = local_sockets.pop(sid, None)
+                                        if lws is not None:
+                                            try:
+                                                await lws.close()
+                                            except Exception:
+                                                pass
+                                        t = ws_tasks.pop(sid, None)
+                                        if t is not None:
+                                            t.cancel()
+                            finally:
+                                stop_task.cancel()
                     except Exception as exc:
                         if self._stop_event.is_set() or stop_ev.is_set():
                             break

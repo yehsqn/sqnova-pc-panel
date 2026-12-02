@@ -725,7 +725,7 @@ def test_ws_screen_streams_jpeg_with_ack_flow_control(test_env, monkeypatch: pyt
     buf = io.BytesIO()
     Image.new("RGB", (64, 36), color=(20, 80, 140)).save(buf, format="JPEG")
     sample_jpeg = buf.getvalue()
-    monkeypatch.setattr(app_module, "capture_screen_jpeg", lambda *args, **kwargs: sample_jpeg)
+    _mock_screen_pipeline(monkeypatch, app_module, sample_jpeg)
 
     login = client.post("/api/auth/login", json={"pin": cfg.pin})
     token = login.json()["token"]
@@ -1315,10 +1315,12 @@ def test_screen_roi_zoom_and_ws_pipelining(test_env, monkeypatch: pytest.MonkeyP
     assert l == 960 and t == 0
     assert roi["left"] == 0.5 and roi["top"] == 0.0 and roi["w"] == 0.5
 
-    def fake_frame(*_args, **_kwargs):
-        return b"\xff\xd8\xff\xe0zoomjpeg", {"left": 0.25, "top": 0.25, "w": 0.5, "h": 0.5, "zoom": 2.0, "cx": 0.5, "cy": 0.5}
-
-    monkeypatch.setattr(app_module, "capture_screen_frame", fake_frame)
+    _mock_screen_pipeline(
+        monkeypatch,
+        app_module,
+        b"\xff\xd8\xff\xe0zoomjpeg",
+        {"left": 0.25, "top": 0.25, "w": 0.5, "h": 0.5, "zoom": 2.0, "cx": 0.5, "cy": 0.5},
+    )
 
     with client.websocket_connect(f"/ws/screen?token={token}") as ws:
         ws.send_json({"active": True, "fps": 20, "quality": 55, "width": 900, "use_ack": True, "zoom": 2.0, "cx": 0.5, "cy": 0.5})
@@ -1518,3 +1520,287 @@ def test_phonebox_pro_template_and_m_cursor_ws(test_env, monkeypatch: pytest.Mon
     assert img.size == (100, 100)
 
 
+def test_peripherals_scan_rgb_and_driver_binding(test_env, monkeypatch: pytest.MonkeyPatch):
+    app, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    monkeypatch.setattr(app.state.peripheral_hub._chroma, "apply_color", lambda *a, **kw: {"ok": True, "endpoints": ["mouse"]})
+    monkeypatch.setattr(app.state.peripheral_hub._openrgb, "is_available", lambda: False)
+    monkeypatch.setattr("modules.peripherals._apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    scan_res = client.get("/api/peripherals")
+    assert scan_res.status_code == 200
+    body = scan_res.json()
+    assert "devices" in body and "bridges" in body and "tuning" in body
+
+    rgb_res = client.post(
+        "/api/peripherals/rgb",
+        json={"color_hex": "#ff0066", "mode": "static", "brightness": 85, "target": "all", "sync_ui": True},
+    )
+    assert rgb_res.status_code == 200
+    assert rgb_res.json()["ok"] is True
+    assert cfg.peripherals["color_hex"] == "#ff0066"
+
+    drv_res = client.post(
+        "/api/peripherals/driver/save",
+        json={"role": "keyboard", "exe_path": r"C:\Drivers\MyKeyboard.exe"},
+    )
+    assert drv_res.status_code == 200
+    assert cfg.peripherals["keyboard_driver_path"] == r"C:\Drivers\MyKeyboard.exe"
+
+
+
+
+
+def test_global_pin_limit_blocks_ip_rotation():
+    from auth import AuthManager
+
+    auth = AuthManager(pin="123456", secret_key="k")
+    auth.global_max_failures = 10
+    # Rotating IPs never trips the per-IP limit, but the global ceiling kicks in.
+    results = [auth.verify_pin(f"10.0.0.{i}", "000000") for i in range(10)]
+    assert results[-1] == (False, auth.global_lockout_seconds)
+    # Even the correct PIN from a fresh IP is refused during the global pause.
+    ok, retry = auth.verify_pin("10.9.9.9", "123456")
+    assert ok is False and retry > 0
+
+
+def test_relay_client_ip_uses_rightmost_forwarded_entry():
+    from relay.server import _CLIENT_IP_HEADERS, _client_ip_from_headers
+
+    spoofed = {"x-forwarded-for": "1.2.3.4, 5.6.7.8, 203.0.113.9"}
+    assert _client_ip_from_headers(spoofed, "10.0.0.1") == "203.0.113.9"
+    assert _client_ip_from_headers({}, "10.0.0.1") == "10.0.0.1"
+    for hdr in ("x-forwarded-for", "cf-connecting-ip", "x-real-ip", "true-client-ip", "forwarded"):
+        assert hdr in _CLIENT_IP_HEADERS
+
+
+def _orgb_v0_controller(dev_type: int, name: str, leds: int) -> bytes:
+    import struct
+
+    def s(txt: str) -> bytes:
+        raw = txt.encode() + b"\x00"
+        return struct.pack("<H", len(raw)) + raw
+
+    body = struct.pack("<i", dev_type) + s(name)
+    body += s("desc") + s("1.0") + s("SN") + s("HID: hid#vid_258a&pid_002a&mi_01")
+    # 1 mode with 2 colours
+    body += struct.pack("<H", 1) + struct.pack("<i", 0)
+    body += s("Direct") + struct.pack("<9I", *range(9)) + struct.pack("<H", 2) + struct.pack("<2I", 1, 2)
+    # 1 zone with a 2x2 matrix
+    body += struct.pack("<H", 1) + s("Keys") + struct.pack("<4I", 1, leds, leds, leds)
+    body += struct.pack("<H", 8 + 16) + struct.pack("<II", 2, 2) + struct.pack("<4I", 0, 1, 2, 3)
+    body += struct.pack("<H", leds) + b"".join(s(f"L{i}") + struct.pack("<I", i) for i in range(leds))
+    body += struct.pack("<H", leds) + struct.pack(f"<{leds}I", *([0] * leds))
+    return struct.pack("<I", len(body) + 4) + body
+
+
+def test_openrgb_parser_reads_real_led_count():
+    from modules.peripherals import OpenRGBMiniClient
+
+    info = OpenRGBMiniClient._parse_controller_summary(_orgb_v0_controller(5, "Test Keyboard", 87))
+    assert info == {"type": 5, "name": "Test Keyboard", "leds": 87, "vid_pid": "258A:002A"}
+
+
+def test_razer_module_not_found_reports_reason(monkeypatch: pytest.MonkeyPatch):
+    from modules.peripherals import RazerChromaClient
+
+    assert RazerChromaClient.BASE_URL.startswith("http://localhost:")
+    client = RazerChromaClient()
+    monkeypatch.setattr(client, "_ensure_session", lambda: "http://localhost:1/chromasdk")
+    monkeypatch.setattr(client, "_put_endpoint", lambda uri, ep, payload: 126)
+    monkeypatch.setattr(client, "_launch_synapse_once", lambda: False)
+    monkeypatch.setattr(client, "synapse_running", lambda: True)
+    res = client.apply_color(255, 0, 0)
+    assert res["ok"] is False and "OpenRGB" in res["error"]
+
+
+def test_openrgb_install_uses_valid_winget_id_and_tracks_result(monkeypatch: pytest.MonkeyPatch):
+    import modules.peripherals as per
+
+    hub = per.PeripheralHub()
+    calls = {}
+    installed = {"v": False}
+
+    class FakeProc:
+        returncode = 0
+
+        def communicate(self):
+            installed["v"] = True
+            return b"Successfully installed", b""
+
+    def fake_popen(cmd, **kw):
+        calls["cmd"] = cmd
+        return FakeProc()
+
+    monkeypatch.setattr(per, "_find_winget", lambda: "winget")
+    monkeypatch.setattr(per, "_find_openrgb_exe", lambda: Path("C:/x/OpenRGB.exe") if installed["v"] else None)
+    monkeypatch.setattr(per.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(hub, "start_openrgb_server", lambda: {"ok": True, "message": "ok"})
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: False)
+
+    res = hub.install_openrgb_winget()
+    assert res["ok"] is True
+    assert calls["cmd"][calls["cmd"].index("--id") + 1] == "OpenRGB.OpenRGB"
+    for t in list(per.threading.enumerate()):
+        if t.name == "openrgb-install":
+            t.join(timeout=2)
+    st = hub.install_status()
+    assert st["state"] == "done" and st["installed"] is True
+
+
+def _mock_screen_pipeline(monkeypatch, app_module, jpeg: bytes, roi: dict | None = None) -> None:
+    """Replace capture + encode of the /ws/screen pipeline with fakes (distinct signature per frame)."""
+    import itertools
+    import time as _time
+
+    from modules.screen_input import RawGrab
+
+    roi = roi or {"left": 0.0, "top": 0.0, "w": 1.0, "h": 1.0, "zoom": 1.0, "cx": 0.5, "cy": 0.5}
+    counter = itertools.count()
+
+    def fake_grab(**_kwargs):
+        return RawGrab(bgra=b"", img=None, width=64, height=36, mon={}, left=0, top=0, crop_w=64, crop_h=36,
+                       roi=dict(roi), ts=_time.monotonic())
+
+    def fake_encode(_grab, *_args, **_kwargs):
+        return jpeg, str(next(counter)).encode()
+
+    monkeypatch.setattr(app_module, "grab_screen_raw", fake_grab)
+    monkeypatch.setattr(app_module, "encode_screen_grab", fake_encode)
+
+
+def test_encode_skips_unchanged_frames():
+    from PIL import Image
+
+    from modules.screen_input import RawGrab, encode_screen_grab
+
+    img = Image.new("RGB", (320, 180), (10, 20, 30))
+    grab = RawGrab(bgra=None, img=img, width=320, height=180, mon={"left": 0, "top": 0}, left=0, top=0,
+                   crop_w=320, crop_h=180, roi={}, ts=0.0)
+    first, sig = encode_screen_grab(grab, 50, 320, draw_cursor=False)
+    assert first is not None and first[:2] == b"\xff\xd8"
+    again, sig2 = encode_screen_grab(grab, 50, 320, draw_cursor=False, prev_signature=sig)
+    assert again is None and sig2 == sig
+
+
+def test_grab_falls_back_to_mss_when_dxgi_unavailable(monkeypatch: pytest.MonkeyPatch):
+    import modules.screen_input as si
+
+    class FakeShot:
+        width, height = 4, 2
+        bgra = bytes(4 * 2 * 4)
+
+    class FakeMss:
+        monitors = [{"left": 0, "top": 0, "width": 4, "height": 2}] * 2
+
+        def grab(self, rect):
+            return FakeShot()
+
+    monkeypatch.setattr(si, "_get_mss", lambda reset=False: FakeMss())
+    monkeypatch.setattr(si._DXGI, "grab", lambda mon, region: None)
+    grab = si.grab_screen_raw(1)
+    assert isinstance(grab.bgra, bytes) and (grab.width, grab.height) == (4, 2)
+
+
+def test_steelseries_gamesense_binds_and_sends_color(tmp_path: Path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from modules.peripherals import SteelSeriesGameSenseClient
+
+    calls: list[tuple[str, dict]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    props = tmp_path / "coreProps.json"
+    props.write_text(json.dumps({"address": f"127.0.0.1:{server.server_port}"}), encoding="utf-8")
+    try:
+        client = SteelSeriesGameSenseClient(core_props=props)
+        assert client.apply_color(255, 10, 0, target="keyboard") == {"ok": True}
+        assert client.apply_color(0, 0, 255, target="keyboard") == {"ok": True}
+        paths = [c[0] for c in calls]
+        assert paths.count("/bind_game_event") == 1  # bound once, reused
+        bind = next(b for pth, b in calls if pth == "/bind_game_event")
+        assert bind["handlers"][0]["device-type"] == "rgb-per-key-zones"
+        events = [b for pth, b in calls if pth == "/game_event"]
+        assert events[0]["data"]["frame"]["sq-color"] == {"red": 255, "green": 10, "blue": 0}
+        assert events[0]["data"]["value"] != events[1]["data"]["value"]
+        client.close()
+    finally:
+        server.shutdown()
+
+    missing = SteelSeriesGameSenseClient(core_props=tmp_path / "none.json")
+    assert missing.apply_color(1, 2, 3) == {"ok": False, "skipped": True}
+
+
+def test_logitech_led_sdk_uses_percentages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import modules.peripherals as per
+
+    seen = {}
+
+    class Fn:
+        def __init__(self, name, ret=True):
+            self.name, self.ret, self.restype = name, ret, None
+
+        def __call__(self, *args):
+            seen.setdefault(self.name, []).append(args)
+            return self.ret
+
+    class FakeDll:
+        def __init__(self, path):
+            for n in ("LogiLedInit", "LogiLedSetTargetDevice", "LogiLedSetLighting", "LogiLedShutdown"):
+                setattr(self, n, Fn(n))
+
+    dll = tmp_path / "sdk_legacy_led_x64.dll"
+    dll.write_bytes(b"MZ")
+    monkeypatch.setattr(per.ctypes, "CDLL", FakeDll)
+    monkeypatch.setattr(per.time, "sleep", lambda s: None)
+    client = per.LogitechLedClient(dll_finder=lambda: dll)
+    assert client.apply_color(255, 128, 0) == {"ok": True}
+    assert seen["LogiLedSetLighting"][-1] == (100, 50, 0)
+    assert seen["LogiLedSetTargetDevice"][0] == (7,)
+    client.close()
+    assert "LogiLedShutdown" in seen
+
+    absent = per.LogitechLedClient(dll_finder=lambda: None)
+    assert absent.apply_color(1, 2, 3) == {"ok": False, "skipped": True}
+
+
+def test_openrgb_non_usb_devices_listed_and_admin_start(monkeypatch: pytest.MonkeyPatch):
+    import modules.peripherals as per
+
+    hub = per.PeripheralHub()
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "list_controllers",
+        lambda: [{"type": 2, "name": "MSI GeForce RTX 3060", "leds": 4, "vid_pid": ""},
+                 {"type": 0, "name": "MSI MAG B550", "leds": 6, "vid_pid": "1462:7C56"}],
+    )
+    monkeypatch.setattr(hub._chroma, "is_listening", lambda: False)
+    monkeypatch.setattr(hub._chroma, "is_installed_or_listening", lambda: False)
+    monkeypatch.setattr(hub._steelseries, "is_installed", lambda: False)
+    monkeypatch.setattr(hub._logitech, "is_installed", lambda: False)
+    monkeypatch.setattr(per, "_has_msi_gpu", lambda: True)
+    res = hub.scan(force=True)
+    names = {d["model"]: d for d in res["devices"]}
+    assert names["MSI GeForce RTX 3060"]["brand"] == "Ekran Kartı"
+    assert names["MSI MAG B550"]["control"] == "openrgb"
+    assert "Yönetici" in res["note"]
+
+    monkeypatch.setattr(per, "_find_openrgb_exe", lambda: None)
+    assert hub.start_openrgb_server(admin=True)["ok"] is False
