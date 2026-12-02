@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 import pyperclip
 import pystray
 
-from config import PanelConfig, load_config
+from config import PanelConfig, load_config, permanent_url
 from install_autostart import install_autostart, is_autostart_enabled, remove_autostart
 from modules.remote_tunnel import stop_orphaned_tunnels
 
@@ -38,9 +38,8 @@ def _ensure_pythonw_streams() -> None:
 
 def _best_share_url(cfg: PanelConfig) -> str:
     """Return the preferred connection URL (Render permanent URL or local QR URL)."""
-    relay = (cfg.relay_url or "").strip().rstrip("/")
-    if relay:
-        return relay
+    if cfg.remote_access:
+        return permanent_url(cfg)
     pub = (cfg.public_url or "").strip().rstrip("/")
     if pub:
         return pub
@@ -279,9 +278,9 @@ def main() -> None:
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("📱 Bağlantı & QR Penceresini Aç", on_open_qr, default=True),
         pystray.MenuItem(
-            "🌐 Kalıcı Render Adresini Aç",
+            "🌐 Kalıcı Adresi Aç (her yerden)",
             on_open_render,
-            visible=lambda _it: bool((_current_cfg().relay_url or "").strip()),
+            visible=lambda _it: bool(_current_cfg().remote_access),
         ),
         pystray.MenuItem("📋 Bağlantı Adresini Kopyala", on_copy_url),
         pystray.Menu.SEPARATOR,

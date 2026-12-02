@@ -88,10 +88,95 @@ def _aqi_label_tr(score: int) -> str:
     return "Sağlıksız"
 
 
-async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
-    """Fetch current, hourly, 5-day forecast, sunrise/sunset, and AQI via Open-Meteo."""
+AUTO_CITY_VALUES = {"", "otomatik", "auto"}
+_LOCATION_CACHE: dict[str, Any] = {}
+_GEO_UA = {"User-Agent": "sqnova-pc-panel/1.0 (weather widget)"}
+
+
+def is_auto_city(city: str | None) -> bool:
+    return (city or "").strip().lower() in AUTO_CITY_VALUES
+
+
+async def reverse_geocode(lat: float, lon: float) -> str:
+    """City/district name for coordinates (OpenStreetMap Nominatim, Turkish names)."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0, headers=_GEO_UA) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "format": "jsonv2", "zoom": 10, "accept-language": "tr"},
+            )
+            r.raise_for_status()
+            addr = (r.json() or {}).get("address") or {}
+            # "İlçe, İl" reads best for weather in Turkey; "city" is often just a neighbourhood there.
+            province = addr.get("province") or addr.get("state") or addr.get("city")
+            district = addr.get("district") or addr.get("town") or addr.get("county") or addr.get("city_district")
+            if district and province and district != province:
+                return f"{district}, {province}"
+            if province or district:
+                return str(province or district)
+    except Exception:
+        pass
+    return "Konumum"
+
+
+def _windows_location() -> dict[str, Any] | None:
+    """Ask Windows Location (Wi-Fi/GPS positioning) for coordinates; None if disabled or denied."""
+    if not hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+        "[void][Windows.Devices.Geolocation.Geolocator,Windows.Devices.Geolocation,ContentType=WindowsRuntime];"
+        "$m=([System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 "
+        "-and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];"
+        "$g=New-Object Windows.Devices.Geolocation.Geolocator;"
+        "$t=$m.MakeGenericMethod([Windows.Devices.Geolocation.Geoposition]).Invoke($null,@($g.GetGeopositionAsync()));"
+        "if($t.Wait(6000)){$c=$t.Result.Coordinate.Point.Position;\"$($c.Latitude);$($c.Longitude)\"}"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=9, creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout.strip()
+        lat_s, lon_s = out.splitlines()[-1].split(";")
+        lat, lon = float(lat_s.replace(",", ".")), float(lon_s.replace(",", "."))
+        if lat == 0 and lon == 0:
+            return None
+        return {"lat": lat, "lon": lon}
+    except Exception:
+        return None
+
+
+async def detect_pc_location() -> dict[str, Any] | None:
+    """PC location for 'automatic' weather: Windows Location first, then IP geolocation. Cached 6 h."""
+    cached = _LOCATION_CACHE.get("pc")
+    if cached and time.monotonic() - cached["ts"] < 6 * 3600:
+        return dict(cached["data"])
+    data: dict[str, Any] | None = None
+    win = await asyncio.to_thread(_windows_location)
+    if win:
+        data = {**win, "name": await reverse_geocode(win["lat"], win["lon"]), "source": "pc"}
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=5.0, headers=_GEO_UA) as client:
+                r = await client.get("https://ipwho.is/", params={"fields": "success,city,latitude,longitude"})
+                j = r.json() or {}
+            if j.get("success") and j.get("latitude") is not None:
+                data = {"lat": float(j["latitude"]), "lon": float(j["longitude"]),
+                        "name": str(j.get("city") or "Konumum"), "source": "ip"}
+        except Exception:
+            data = None
+    if data:
+        _LOCATION_CACHE["pc"] = {"ts": time.monotonic(), "data": data}
+    return data
+
+
+async def get_weather(city: str = "Istanbul", coords: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fetch current, hourly, 5-day forecast, sunrise/sunset, and AQI via Open-Meteo.
+
+    With coords ({lat, lon, name}) the city lookup is skipped.
+    """
     cleaned = (city or "Istanbul").strip()[:60] or "Istanbul"
-    cache_key = cleaned.lower()
+    cache_key = f"@{coords['lat']:.2f},{coords['lon']:.2f}" if coords else cleaned.lower()
     now = time.monotonic()
     cached = _WEATHER_CACHE.get(cache_key)
     if cached and (now - float(cached.get("ts", 0.0))) < 900.0:
@@ -99,19 +184,24 @@ async def get_weather(city: str = "Istanbul") -> dict[str, Any]:
 
     try:
         async with httpx.AsyncClient(timeout=5.5) as client:
-            geo = await client.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": cleaned, "count": 1, "language": "tr", "format": "json"},
-            )
-            geo.raise_for_status()
-            results = (geo.json() or {}).get("results") or []
-            if not results:
-                return {"available": False, "city": cleaned, "error": "Şehir bulunamadı."}
+            if coords:
+                lat = float(coords["lat"])
+                lon = float(coords["lon"])
+                resolved_name = str(coords.get("name") or "Konumum")
+            else:
+                geo = await client.get(
+                    "https://geocoding-api.open-meteo.com/v1/search",
+                    params={"name": cleaned, "count": 1, "language": "tr", "format": "json"},
+                )
+                geo.raise_for_status()
+                results = (geo.json() or {}).get("results") or []
+                if not results:
+                    return {"available": False, "city": cleaned, "error": "Şehir bulunamadı."}
 
-            loc = results[0]
-            lat = loc["latitude"]
-            lon = loc["longitude"]
-            resolved_name = str(loc.get("name") or cleaned)
+                loc = results[0]
+                lat = loc["latitude"]
+                lon = loc["longitude"]
+                resolved_name = str(loc.get("name") or cleaned)
 
             wx_task = client.get(
                 "https://api.open-meteo.com/v1/forecast",

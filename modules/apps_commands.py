@@ -277,3 +277,138 @@ def remove_quick_app(cfg: PanelConfig, app_id: str) -> dict[str, str]:
     if not os.environ.get("PANEL_SKIP_SAVE"):
         save_config(cfg)
     return {"removed": app_id}
+
+
+_NOISE_APP_WORDS = (
+    "uninstall", "kaldır", "readme", "benioku", "help", "yardım", "manual",
+    "website", "web sitesi", "license", "lisans", "updater", "güncelle",
+    "setup", "install", "kurulum", "diagnostic", "tanılama", "crash",
+    "documentation", "release notes", "command prompt", "node.js command",
+)
+
+
+def get_phone_app_hub(cfg: PanelConfig, refresh: bool = False) -> dict[str, Any]:
+    """Return open PC windows (as mobile multitasking cards) and installed PC apps (as mobile app launcher grid)."""
+    running = list_open_windows()
+    launcher: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _find_running_hwnd(label: str) -> int:
+        fl = _fold(label)
+        if not fl:
+            return 0
+        for w in running:
+            if _match_score(fl, _fold(w.get("app_name", ""))) >= 0.78 or _match_score(fl, _fold(w.get("title", ""))) >= 0.8:
+                return int(w["hwnd"])
+        return 0
+
+    for q in cfg.quick_apps:
+        nm = str(q.get("name") or "").strip()
+        fk = _fold(nm)
+        if not nm or fk in seen:
+            continue
+        seen.add(fk)
+        launcher.append(
+            {
+                "name": nm,
+                "kind": "quick",
+                "target": str(q.get("id") or ""),
+                "pinned": True,
+                "running_hwnd": _find_running_hwnd(nm),
+            }
+        )
+
+    for inst in list_installed_apps(force=refresh):
+        nm = str(inst.get("name") or "").strip()
+        fk = str(inst.get("folded") or _fold(nm))
+        if not nm or len(nm) < 2 or fk in seen:
+            continue
+        if any(bad in fk for bad in _NOISE_APP_WORDS):
+            continue
+        seen.add(fk)
+        launcher.append(
+            {
+                "name": nm,
+                "kind": inst["kind"],
+                "target": inst["target"],
+                "pinned": False,
+                "running_hwnd": _find_running_hwnd(nm),
+            }
+        )
+        if len(launcher) >= 60:
+            break
+
+    return {"running": running, "apps": launcher}
+
+
+def launch_phone_app(
+    cfg: PanelConfig,
+    kind: str,
+    target: str,
+    name: str = "",
+    hwnd: int = 0,
+) -> dict[str, Any]:
+    """Focus existing PC window or launch installed PC app and detect its foreground HWND for Phone App Mode."""
+    if hwnd > 0:
+        try:
+            control_window(int(hwnd), "focus")
+            wins = list_open_windows()
+            matched = next((w for w in wins if int(w["hwnd"]) == int(hwnd)), None)
+            return {
+                "ok": True,
+                "hwnd": int(hwnd),
+                "title": matched["title"] if matched else (name or "Uygulama"),
+                "app_name": matched.get("app_name", name) if matched else name,
+            }
+        except Exception:
+            pass
+
+    before_hwnds = {int(w["hwnd"]) for w in list_open_windows()}
+
+    if kind == "quick":
+        launch_quick_app(cfg, target)
+    elif kind == "startapp":
+        subprocess.Popen(
+            ["explorer.exe", f"shell:AppsFolder\\{target}"],
+            shell=False,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    elif kind == "lnk" and os.path.exists(target):
+        os.startfile(target)  # type: ignore[attr-defined]
+    else:
+        open_or_focus_app(name or target, cfg)
+
+    folded_name = _fold(name or target)
+    found_win: dict[str, Any] | None = None
+    for _ in range(14):
+        time.sleep(0.15)
+        wins = list_open_windows()
+        # Prefer brand-new window first
+        for w in wins:
+            if int(w["hwnd"]) not in before_hwnds:
+                found_win = w
+                break
+        if found_win:
+            break
+        # Or window matching launched app name
+        if folded_name:
+            for w in wins:
+                if _match_score(folded_name, _fold(w.get("app_name", ""))) >= 0.76 or _match_score(folded_name, _fold(w.get("title", ""))) >= 0.76:
+                    found_win = w
+                    break
+            if found_win:
+                break
+
+    if found_win is not None:
+        try:
+            control_window(int(found_win["hwnd"]), "focus")
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "hwnd": int(found_win["hwnd"]),
+            "title": found_win.get("title") or name,
+            "app_name": found_win.get("app_name") or name,
+        }
+
+    return {"ok": True, "hwnd": 0, "title": name or target, "app_name": name or target}

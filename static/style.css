@@ -311,8 +311,8 @@ button, input, select, textarea {
   backdrop-filter: blur(16px);
   border-top: 1px solid var(--border);
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 3px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
 }
 
 .nav-btn {
@@ -326,8 +326,8 @@ button, input, select, textarea {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  padding: 3px 2px;
-  font-size: 0.64rem;
+  padding: 3px 1px;
+  font-size: 0.6rem;
   font-weight: 700;
   letter-spacing: 0.01em;
   cursor: pointer;
@@ -2671,3 +2671,280 @@ body.desk-fullscreen .deck-exit-fs-btn { display: inline-flex !important; }
 .nx-dev-meta { min-width: 0; flex: 1 1 auto; }
 .nx-dev-title, .nx-dev-sub { overflow-wrap: anywhere; white-space: normal; text-overflow: clip; }
 .nx-dev-badge { flex-shrink: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
+
+
+/* ---- Paired devices & approval ---- */
+.auth-pending { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 8px 0 4px; }
+.auth-pending-title { font-weight: 600; font-size: 1.02rem; }
+.auth-pending-spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid rgba(148, 163, 184, 0.25); border-top-color: #00f5a0; animation: authspin 0.9s linear infinite; }
+@keyframes authspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .auth-pending-spinner { animation: none; } }
+.device-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.device-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); flex-wrap: wrap; }
+.device-meta { min-width: 0; flex: 1 1 180px; }
+.device-title { font-weight: 600; overflow-wrap: anywhere; }
+.device-sub { font-size: 0.78rem; color: #94a3b8; margin-top: 2px; overflow-wrap: anywhere; }
+.device-btns { display: flex; gap: 6px; flex-shrink: 0; }
+.device-actions { margin-top: 10px; }
+.toggle-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; cursor: pointer; }
+.toggle-row input { width: 18px; height: 18px; accent-color: #00f5a0; }
+.badge-warn { background: rgba(251, 191, 36, 0.15); border-color: rgba(251, 191, 36, 0.4); color: #fde68a; }
+.pending-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #fbbf24; margin-left: 4px; vertical-align: middle; }
+
+/* ---- Move-to-permanent-address banner ---- */
+.stable-banner { position: fixed; left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom, 0px)); z-index: 60;
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px;
+  background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(251, 191, 36, 0.45); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); }
+.stable-banner-text { flex: 1 1 220px; font-size: 0.84rem; line-height: 1.4; color: #e2e8f0; }
+.stable-banner-btns { display: flex; gap: 6px; flex-shrink: 0; }
+@media (min-width: 900px) { .stable-banner { left: auto; max-width: 460px; bottom: 20px; } }
+
+/* =========================================================================
+   PHONE APP MODE (PC APPS AS NATIVE MOBILE APPS)
+   ========================================================================= */
+.nx-appmode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.14), var(--surface));
+  border: 1px solid rgba(var(--accent-rgb), 0.42);
+  border-radius: 10px;
+}
+
+.nx-appmode-pill {
+  appearance: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.nx-appmode-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+.nx-appmode-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nx-appmode-btn {
+  appearance: none;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.nx-appmode-danger {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.nx-phone-gesture-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.nx-gest-btn {
+  appearance: none;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.nx-gest-btn:active {
+  transform: scale(0.96);
+  border-color: var(--accent);
+}
+.nx-gest-home {
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent);
+}
+
+/* Multitasking Recent App Cards */
+.nx-recents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 10px;
+}
+
+.nx-recent-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.15s ease;
+}
+.nx-recent-card.is-fg {
+  border-color: rgba(var(--accent-rgb), 0.5);
+}
+
+.nx-recent-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #050508;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+.nx-recent-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.nx-recent-placeholder {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.nx-recent-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(9, 9, 11, 0.85);
+  border: 1px solid var(--border);
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+.nx-recent-body {
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.nx-recent-app {
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nx-recent-win {
+  font-size: 0.71rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: -4px;
+}
+.nx-recent-btns {
+  display: grid;
+  grid-template-columns: 1.5fr repeat(3, auto);
+  gap: 4px;
+}
+
+/* iOS/Android Springboard App Launcher Grid */
+.nx-springboard-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (min-width: 680px) {
+  .nx-springboard-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1040px) {
+  .nx-springboard-grid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+
+.nx-app-tile {
+  position: relative;
+  appearance: none;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 6px 9px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text);
+  transition: transform 0.1s ease, border-color 0.15s ease;
+}
+.nx-app-tile:active {
+  transform: scale(0.94);
+}
+.nx-app-tile.running {
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.nx-app-monogram {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: linear-gradient(145deg, var(--surface-3), var(--surface));
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: var(--accent);
+  letter-spacing: -0.02em;
+}
+
+.nx-app-live-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+}
+
+.nx-app-lbl {
+  width: 100%;
+  font-size: 0.69rem;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.auth-pcs-link { display: block; text-align: center; margin-top: 12px; color: #38bdf8; font-size: 0.88rem; text-decoration: none; }
+.auth-pcs-link.hidden { display: none; }

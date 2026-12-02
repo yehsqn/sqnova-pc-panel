@@ -48,30 +48,67 @@ class AuthManager:
         digest = hmac.new(self._secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
-    def create_session_token(self) -> str:
+    def create_session_token(self, device_id: str | None = None) -> str:
         payload = {
             "iat": int(time.time()),
             "exp": int(time.time()) + self._ttl,
             "nonce": secrets.token_hex(8),
         }
+        if device_id:
+            payload["did"] = device_id
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         payload_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
         sig = self._sign(payload_b64)
         return f"{payload_b64}.{sig}"
 
-    def verify_session_token(self, token: str | None) -> bool:
+    def decode_session_token(self, token: str | None) -> dict | None:
+        """Return the payload of a correctly signed, unexpired token whose device is still paired."""
         if not token or "." not in token:
-            return False
+            return None
         try:
             payload_b64, sig = token.split(".", 1)
             expected_sig = self._sign(payload_b64)
             if not hmac.compare_digest(sig, expected_sig):
-                return False
+                return None
             padded = payload_b64 + "=" * (-len(payload_b64) % 4)
             payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-            return int(payload.get("exp", 0)) > int(time.time())
+            if int(payload.get("exp", 0)) <= int(time.time()):
+                return None
         except Exception:
-            return False
+            return None
+        did = payload.get("did")
+        if not self.device_check(did):
+            return None
+        self.device_touch(did)
+        return payload
+
+    def verify_session_token(self, token: str | None) -> bool:
+        return self.decode_session_token(token) is not None
+
+    # Replaced by the app with the device registry; default accepts any signed token.
+    def device_check(self, did: str | None) -> bool:  # noqa: D401 - overridable hook
+        return True
+
+    def device_touch(self, did: str | None) -> None:
+        return None
+
+    def _request_token(self, conn: Request | WebSocket) -> str | None:
+        cookie = conn.cookies.get(SESSION_COOKIE_NAME)
+        if self.decode_session_token(cookie) is not None:
+            return cookie
+        if isinstance(conn, Request):
+            auth_header = conn.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                return auth_header[7:].strip()
+            return None
+        return conn.query_params.get("token")
+
+    def current_device(self, conn: Request | WebSocket) -> tuple[bool, str | None]:
+        """(authenticated, device_id) for a request or websocket; device_id is None for legacy tokens."""
+        payload = self.decode_session_token(self._request_token(conn))
+        if payload is None:
+            return False, None
+        return True, payload.get("did")
 
     def verify_pin(self, client_ip: str, candidate_pin: str) -> tuple[bool, int]:
         """Verify PIN with rate limiting. Returns (ok, retry_after_seconds)."""

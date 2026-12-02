@@ -16,7 +16,7 @@ import qrcode
 import uvicorn
 
 from app import create_app
-from config import BASE_DIR, PanelConfig, load_config
+from config import BASE_DIR, PanelConfig, effective_relay, load_config
 from modules.remote_tunnel import RemoteTunnelManager, stop_orphaned_tunnels
 from modules.system_monitor import (
     get_default_route_ip as _get_default_route_ip,
@@ -183,8 +183,8 @@ def main() -> None:
         cloudflared_token=cfg.cloudflared_token,
         fixed_public_url=cfg.public_url,
         on_url_change=_on_tunnel_url,
-        relay_url=cfg.relay_url,
-        relay_secret=cfg.relay_secret,
+        relay_url=effective_relay(cfg)[0],
+        relay_secret=effective_relay(cfg)[1],
     )
     app = create_app(cfg, tunnel_manager=tunnel)
     pairing_holder["code"] = app.state.pairing_code

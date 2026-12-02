@@ -373,33 +373,95 @@ class RawGrab:
             setattr(self, k, kw.get(k))
 
 
+def _resolve_window_crop(
+    mons: list[dict[str, Any]], window_hwnd: int
+) -> tuple[int, dict[str, Any], int, int, int, int, dict[str, Any]] | None:
+    """Map an HWND's visible desktop rectangle onto its containing monitor for seamless Single-App streaming."""
+    if window_hwnd <= 0 or not user32.IsWindow(wintypes.HWND(window_hwnd)) or user32.IsIconic(wintypes.HWND(window_hwnd)):
+        return None
+    rect = wintypes.RECT()
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
+    got = False
+    if dwmapi is not None:
+        if dwmapi.DwmGetWindowAttribute(wintypes.HWND(window_hwnd), wintypes.DWORD(9), ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+            got = (rect.right - rect.left) > 32 and (rect.bottom - rect.top) > 32
+    if not got:
+        if not user32.GetWindowRect(wintypes.HWND(window_hwnd), ctypes.byref(rect)):
+            return None
+    wl, wt_y, wr, wb = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    if wr - wl <= 32 or wb - wt_y <= 32:
+        return None
+
+    best_idx = 1 if len(mons) > 1 else 0
+    best_area = -1
+    for i in range(1, len(mons)):
+        m = mons[i]
+        ix1 = max(wl, m["left"])
+        iy1 = max(wt_y, m["top"])
+        ix2 = min(wr, m["left"] + m["width"])
+        iy2 = min(wb, m["top"] + m["height"])
+        area = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if area > best_area:
+            best_area = area
+            best_idx = i
+
+    mon = mons[best_idx]
+    mw = max(1, int(mon["width"]))
+    mh = max(1, int(mon["height"]))
+    cl = max(0, min(mw - 64, wl - mon["left"]))
+    ct = max(0, min(mh - 64, wt_y - mon["top"]))
+    cr = max(cl + 64, min(mw, wr - mon["left"]))
+    cb = max(ct + 64, min(mh, wb - mon["top"]))
+    cw = cr - cl
+    ch = cb - ct
+    roi = {
+        "left": round(cl / mw, 4),
+        "top": round(ct / mh, 4),
+        "w": round(cw / mw, 4),
+        "h": round(ch / mh, 4),
+        "zoom": round(mw / max(1, cw), 2),
+        "cx": round((cl + cw / 2.0) / mw, 4),
+        "cy": round((ct + ch / 2.0) / mh, 4),
+        "monitor": best_idx,
+        "hwnd": int(window_hwnd),
+    }
+    return best_idx, mon, cl, ct, cw, ch, roi
+
+
 def grab_screen_raw(
     monitor_index: int = 1,
     zoom: float = 1.0,
     cx: float = 0.5,
     cy: float = 0.5,
     follow_cursor: bool = False,
+    window_hwnd: int = 0,
 ) -> RawGrab:
     """Capture pixels only (the slow GDI part). Encoding happens separately so the
     stream can grab frame N+1 while frame N is still being encoded and sent."""
     ts = time.monotonic()
     sct = _get_mss()
-    idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
-    if idx >= len(sct.monitors):
-        idx = 0
-    mon = sct.monitors[idx]
+    win_crop = _resolve_window_crop(sct.monitors, int(window_hwnd)) if window_hwnd > 0 else None
 
-    if follow_cursor and zoom > 1.02:
-        cx, cy = get_cursor_normalized(idx)
+    if win_crop is not None:
+        idx, mon, left, top, crop_w, crop_h, roi = win_crop
+        grab_rect = {"left": mon["left"] + left, "top": mon["top"] + top, "width": crop_w, "height": crop_h}
+    else:
+        idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+        if idx >= len(sct.monitors):
+            idx = 0
+        mon = sct.monitors[idx]
 
-    left, top, right, bottom, roi = compute_zoom_roi(mon["width"], mon["height"], zoom=zoom, cx=cx, cy=cy)
-    crop_w = max(1, right - left)
-    crop_h = max(1, bottom - top)
-    grab_rect = (
-        {"left": mon["left"] + left, "top": mon["top"] + top, "width": crop_w, "height": crop_h}
-        if roi["zoom"] > 1.02
-        else mon
-    )
+        if follow_cursor and zoom > 1.02:
+            cx, cy = get_cursor_normalized(idx)
+
+        left, top, right, bottom, roi = compute_zoom_roi(mon["width"], mon["height"], zoom=zoom, cx=cx, cy=cy)
+        crop_w = max(1, right - left)
+        crop_h = max(1, bottom - top)
+        grab_rect = (
+            {"left": mon["left"] + left, "top": mon["top"] + top, "width": crop_w, "height": crop_h}
+            if roi["zoom"] > 1.02
+            else mon
+        )
     geo = {"mon": mon, "left": left, "top": top, "crop_w": crop_w, "crop_h": crop_h, "roi": roi, "ts": ts}
 
     if idx >= 1:

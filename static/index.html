@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png?v=sqnova20" />
   <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-512.png?v=sqnova20" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png?v=sqnova20" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova21" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova22" />
 </head>
 <body>
   <!-- AUTH GATE -->
@@ -55,7 +55,16 @@
         <input id="pin-input" class="input input-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="6 Haneli PIN" />
         <button id="login-btn" class="btn btn-primary btn-full" type="button">Sisteme Bağlan</button>
       </div>
+      <div id="auth-pending" class="auth-pending hidden" role="status" aria-live="polite">
+        <div class="auth-pending-spinner" aria-hidden="true"></div>
+        <div class="auth-pending-title">Bilgisayarda onay bekleniyor</div>
+        <p class="muted small">PIN doğru. Bilgisayarın ekranında çıkan pencerede <strong>Evet</strong>'e basın
+          ya da daha önce bağlanmış bir telefondan <strong>Sistem → Cihazlar</strong> bölümünde izin verin.</p>
+        <div id="auth-pending-timer" class="muted small"></div>
+        <button id="auth-pending-cancel" class="btn btn-sm" type="button">Vazgeç</button>
+      </div>
       <p id="auth-error" class="error-text hidden"></p>
+      <a id="auth-pcs-link" class="auth-pcs-link hidden" href="/pcs">Diğer bilgisayarlarım</a>
       <p class="brand-footer">Bu bir <strong>sqnova software</strong> ürünüdür.</p>
     </div>
   </div>
@@ -92,6 +101,9 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
         </button>
         <button id="screen-lock-btn" class="nx-pill-btn" type="button" title="Uzaktan Kontrol Kilidi">Açık</button>
+        <button id="pcs-btn" class="nx-icon-btn hidden" type="button" title="Bilgisayarlarım" aria-label="Bilgisayarlarım">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="13" height="10" rx="1.5"/><path d="M6 18h5"/><rect x="17" y="7" width="5" height="12" rx="1"/></svg>
+        </button>
         <button id="logout-btn" class="nx-icon-btn" type="button" title="Oturumu Kapat" aria-label="Çıkış">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         </button>
@@ -104,6 +116,10 @@
         <button class="nav-btn active" data-tab="tab-screen" type="button">
           <svg class="nx-nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           <span>Ekran</span>
+        </button>
+        <button class="nav-btn" data-tab="tab-phoneapps" type="button">
+          <svg class="nx-nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="5" y="2" width="14" height="20" rx="3"/><circle cx="9.5" cy="7" r="1.2"/><circle cx="14.5" cy="7" r="1.2"/><circle cx="9.5" cy="11.5" r="1.2"/><circle cx="14.5" cy="11.5" r="1.2"/><line x1="9.5" y1="18.5" x2="14.5" y2="18.5"/></svg>
+          <span>Uygulama</span>
         </button>
         <button class="nav-btn" data-tab="tab-rgb" type="button">
           <svg class="nx-nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="13" height="10" rx="2"/><path d="M18 6a3 3 0 0 1 3 3v4a3 3 0 0 1-6 0V9a3 3 0 0 1 3-3Z"/><line x1="18" y1="9" x2="18" y2="11"/><line x1="5" y1="10" x2="12" y2="10"/><line x1="5" y1="13" x2="10" y2="13"/></svg>
@@ -133,8 +149,19 @@
              ========================================================= -->
         <section id="tab-screen" class="tab-panel active">
           <div class="nx-remote-layout">
-            <!-- Sol / Üst: Engelsiz 16:9 Canlı Monitör Sahnesi -->
+            <!-- Sol / Üst: Engelsiz 16:9 Canlı Monitör Sahnesi (veya Tekil Uygulama Sahnesi) -->
             <div class="nx-monitor-pane">
+              <!-- Telefon Uygulaması Modu Üst Çubuğu (yalnızca tek uygulama seçildiğinde görünür) -->
+              <div id="app-mode-banner" class="nx-appmode-bar hidden">
+                <button id="app-mode-back-btn" class="nx-appmode-pill" type="button" title="Uygulama Ekranına Dön">← Uygulamalar</button>
+                <span id="app-mode-title" class="nx-appmode-title">Uygulama</span>
+                <div class="nx-appmode-actions">
+                  <button id="app-mode-max-btn" class="nx-appmode-btn" type="button" title="PC'de Tam Ekran Yap">Büyüt</button>
+                  <button id="app-mode-exit-btn" class="nx-appmode-btn" type="button" title="Tüm Masaüstünü Göster">Masaüstü</button>
+                  <button id="app-mode-close-btn" class="nx-appmode-btn nx-appmode-danger" type="button" title="Uygulamayı Kapat">✕</button>
+                </div>
+              </div>
+
               <div id="screen-box" class="screen-box">
                 <img id="screen-img" class="hidden" alt="PC Ekranı" />
                 <canvas id="screen-canvas" class="hidden"></canvas>
@@ -230,6 +257,14 @@
                 <button id="fullscreen-btn" class="nx-sbtn nx-sbtn-icon nx-sbtn-accent" type="button" title="Tam Ekran" aria-label="Tam Ekran">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
                 </button>
+              </div>
+
+              <!-- Telefon Navigasyon Barı (Uygulama Modu Aktifken Android/iOS Benzeri Alt Gezinme) -->
+              <div id="app-mode-navbar" class="nx-phone-gesture-bar hidden">
+                <button class="nx-gest-btn" data-combo="alt+left" type="button" title="Geri (Alt+Sol)">◁ Geri</button>
+                <button id="app-nav-home-btn" class="nx-gest-btn nx-gest-home" type="button" title="Uygulama Ana Ekranı">⌂ Ana Ekran</button>
+                <button id="app-nav-recents-btn" class="nx-gest-btn" type="button" title="Açık Uygulamalar">▢ Açık</button>
+                <button class="nx-gest-btn" data-key="f5" type="button" title="Yenile (F5)">↻ Yenile</button>
               </div>
             </div>
 
@@ -343,6 +378,50 @@
                 <p id="control-lock-note" class="muted small"></p>
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- =========================================================
+             MODÜL 1.5: TELEFON UYGULAMASI MODU (PC UYGULAMALARINI MOBİL GİBİ YÖNET)
+             ========================================================= -->
+        <section id="tab-phoneapps" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <span class="nx-section-kicker">PHONE APP MULTITASKING</span>
+                <h2 class="nx-card-h2">Açık PC Uygulamaları</h2>
+              </div>
+              <div class="row">
+                <button id="phoneapps-desk-btn" class="btn btn-sm" type="button">Tüm Masaüstü</button>
+                <button id="phoneapps-refresh-btn" class="btn btn-primary btn-sm" type="button">↻ Yenile</button>
+              </div>
+            </div>
+            <p class="muted small" style="margin:-4px 0 10px;">Herhangi bir karta dokunarak o programı telefonda tek başına mobil uygulama gibi tam sahne açıp dokunarak kullanabilirsiniz.</p>
+            <div id="phoneapps-running-grid" class="nx-recents-grid">
+              <div class="muted small">Açık uygulamalar yükleniyor...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <span class="nx-section-kicker">INSTALLED PC APPS</span>
+                <span class="card-title">Uygulama Başlatıcı (Ana Ekran)</span>
+              </div>
+              <button id="phoneapps-add-toggle" class="btn btn-sm" type="button">+ Özel Ekle</button>
+            </div>
+
+            <div id="phoneapps-add-drawer" class="row hidden" style="margin-bottom:8px; flex-wrap:wrap;">
+              <input id="phoneapps-new-name" class="input" type="text" placeholder="Görünen Ad (ör. Photoshop)" />
+              <input id="phoneapps-new-cmd" class="input" type="text" placeholder="Komut veya .exe yolu" />
+              <button id="phoneapps-new-save" class="btn btn-primary btn-sm" type="button">Ekle</button>
+            </div>
+
+            <div class="row" style="margin-bottom:10px;">
+              <input id="phoneapps-search" class="input" type="text" placeholder="Bilgisayardaki uygulamalarda ara (Chrome, Steam, Spotify, Dosya...)" />
+            </div>
+
+            <div id="phoneapps-launcher-grid" class="nx-springboard-grid"></div>
           </div>
         </section>
 
@@ -798,6 +877,7 @@
             <button class="seg-btn" data-apps-panel="apps-panel-wins" type="button">Pencereler</button>
             <button class="seg-btn" data-apps-panel="apps-panel-procs" type="button">İşlemler</button>
             <button class="seg-btn" data-apps-panel="apps-panel-shell" type="button">Terminal</button>
+            <button class="seg-btn" data-apps-panel="apps-panel-devices" type="button">Cihazlar <span id="devices-pending-dot" class="pending-dot hidden" aria-label="Bekleyen istek"></span></button>
           </div>
 
           <div id="apps-panel-telemetry" class="sub-panel active">
@@ -983,6 +1063,35 @@
             </div>
           </div>
 
+          <div id="apps-panel-devices" class="sub-panel">
+            <div id="devices-pending-card" class="card hidden">
+              <div class="card-header">
+                <span class="card-title">Bağlanmak İsteyen Cihazlar</span>
+                <span class="badge badge-warn">Onay bekliyor</span>
+              </div>
+              <div id="devices-pending-list" class="device-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">Bağlı Cihazlar</span>
+                <button id="devices-refresh-btn" class="btn btn-sm" type="button">Yenile</button>
+              </div>
+              <p class="muted small">Bu bilgisayarı kontrol edebilen cihazlar. Tanımadığınız bir cihazı çıkarın; oturumu ve açık bağlantıları anında kapanır.</p>
+              <div id="devices-list" class="device-list"></div>
+              <div class="row device-actions">
+                <button id="devices-revoke-others-btn" class="btn btn-sm btn-danger" type="button">Bu cihaz hariç hepsini çıkar</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <span class="card-title">Yeni Cihaz Onayı</span>
+                <span id="devices-approval-badge" class="badge">—</span>
+              </div>
+              <p class="muted small">Açıkken PIN'i bilen yeni bir cihaz, bilgisayarda onay verilmeden bağlanamaz. Bilgisayarın ekranındaki QR kodu okutan cihazlar onaysız bağlanır. Güvenlik için bu ayar yalnızca bilgisayarın kendisinden kapatılabilir.</p>
+              <label class="toggle-row"><input id="devices-approval-toggle" type="checkbox" /> <span>Yeni cihazlar için bilgisayarda onay iste</span></label>
+            </div>
+          </div>
+
           <div id="apps-panel-shell" class="sub-panel">
             <div id="shell-card" class="card">
               <div class="card-header">
@@ -1062,7 +1171,7 @@
       </div>
       <div class="deck-form-grid">
         <label class="field-lbl">Hava Durumu Şehri
-          <input id="int-weather-city" class="input" type="text" placeholder="Istanbul" />
+          <input id="int-weather-city" class="input" type="text" placeholder="Otomatik (boş bırakın) veya şehir yazın" />
         </label>
         <label class="field-lbl">Ping Sunucusu
           <input id="int-ping-host" class="input" type="text" placeholder="1.1.1.1" />
@@ -1180,7 +1289,7 @@
   <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Desk Modundan Çık</button>
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova20"></script>
-  <script src="/static/deck.js?v=sqnova20"></script>
+  <script src="/static/app.js?v=sqnova22"></script>
+  <script src="/static/deck.js?v=sqnova22"></script>
 </body>
 </html>

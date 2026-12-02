@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from modules.deck_store import default_deck_config, sanitize_deck_config
+from relay.ids import derive_pc_id
+
+# Shared relay hosted for every sqnova install: each PC registers with its own secret.
+DEFAULT_RELAY_URL = "https://sqnova-pc-relay.onrender.com"
 from modules.macros import default_macros
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -111,16 +115,26 @@ class PanelConfig:
     cloudflared_token: str = ""
     public_url: str = ""
     relay_url: str = ""
-    relay_secret: str = ""
+    relay_secret: str = ""  # only for a self-hosted relay in single-PC mode
+    # Private per-PC secret for the shared relay (the public PC id is derived from it).
+    relay_pc_secret: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     quick_apps: list[dict[str, str]] = field(default_factory=_default_quick_apps)
     deck_config: dict[str, Any] = field(default_factory=default_deck_config)
     macros: list[dict[str, Any]] = field(default_factory=default_macros)
     desk_notes: str = ""
     desk_todos: list[dict[str, Any]] = field(default_factory=list)
-    weather_city: str = "Istanbul"
+    weather_city: str = ""  # empty = automatic location
+    # Last location the phone reported for automatic weather ({lat, lon, name, ts}).
+    weather_coords: dict[str, Any] = field(default_factory=dict)
     ping_host: str = "1.1.1.1"
     integrations: dict[str, Any] = field(default_factory=_default_integrations)
     peripherals: dict[str, Any] = field(default_factory=_default_peripherals)
+    # Paired devices (id -> metadata). A session token is valid only while its device is listed.
+    devices: dict[str, Any] = field(default_factory=dict)
+    # New PIN logins must be approved on the PC (or by an already paired device).
+    require_device_approval: bool = True
+    # Tokens issued before device pairing existed keep working until revoked once.
+    legacy_sessions_allowed: bool = True
 
     @property
     def file_roots(self) -> dict[str, Path]:
@@ -191,15 +205,23 @@ def load_config(config_path: Path | None = None) -> PanelConfig:
         public_url=str(os.environ.get("PANEL_PUBLIC_URL") or data.get("public_url") or ""),
         relay_url=str(os.environ.get("PANEL_RELAY_URL") or data.get("relay_url") or "").strip().rstrip("/"),
         relay_secret=str(os.environ.get("PANEL_RELAY_SECRET") or data.get("relay_secret") or "").strip(),
+        relay_pc_secret=str(data.get("relay_pc_secret") or secrets.token_urlsafe(32)),
         quick_apps=merged_apps or _default_quick_apps(),
         deck_config=sanitize_deck_config(data.get("deck_config")) if "deck_config" in data else default_deck_config(),
         macros=macros,
         desk_notes=str(data.get("desk_notes") or ""),
         desk_todos=desk_todos,
-        weather_city=str(data.get("weather_city") or "Istanbul").strip() or "Istanbul",
+        # The old default "Istanbul" was never a real choice; treat it as automatic.
+        weather_city="" if str(data.get("weather_city") or "").strip().lower() in ("", "istanbul") else str(data.get("weather_city")).strip()[:60],
+        weather_coords=dict(data.get("weather_coords") or {}) if isinstance(data.get("weather_coords"), dict) else {},
         ping_host=str(data.get("ping_host") or "1.1.1.1").strip() or "1.1.1.1",
         integrations=_merge_integrations(data.get("integrations")),
         peripherals=_merge_peripherals(data.get("peripherals")),
+        devices={k: v for k, v in (data.get("devices") or {}).items() if isinstance(v, dict)}
+        if isinstance(data.get("devices"), dict)
+        else {},
+        require_device_approval=bool(data.get("require_device_approval", True)),
+        legacy_sessions_allowed=bool(data.get("legacy_sessions_allowed", True)),
     )
 
     if (
@@ -208,6 +230,7 @@ def load_config(config_path: Path | None = None) -> PanelConfig:
         or str(upload_path) != raw_upload_dir
         or "remote_access" not in data
         or "deck_config" not in data
+        or "relay_pc_secret" not in data
     ) and not os.environ.get("PANEL_SKIP_SAVE"):
         save_config(cfg, path)
 
@@ -219,3 +242,23 @@ def save_config(cfg: PanelConfig, config_path: Path | None = None) -> None:
     path = config_path or Path(os.environ.get("PANEL_CONFIG_PATH", DEFAULT_CONFIG_PATH))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def effective_relay(cfg: PanelConfig) -> tuple[str, str, str | None]:
+    """(relay_url, secret, pc_id) the PC should use.
+
+    A custom relay URL with its own RELAY_SECRET keeps the old single-PC mode
+    (pc_id None). Otherwise the PC joins the shared relay with its private
+    per-PC secret and is reachable at <relay>/pc/<pc_id>.
+    """
+    url = (cfg.relay_url or DEFAULT_RELAY_URL).strip().rstrip("/")
+    custom = (cfg.relay_secret or "").strip()
+    if custom and url != DEFAULT_RELAY_URL:
+        return url, custom, None
+    return url, cfg.relay_pc_secret, derive_pc_id(cfg.relay_pc_secret)
+
+
+def permanent_url(cfg: PanelConfig) -> str:
+    """Address that works from anywhere: <relay>/pc/<id> on the shared relay, else the relay itself."""
+    url, _, pc_id = effective_relay(cfg)
+    return f"{url}/pc/{pc_id}" if pc_id else url

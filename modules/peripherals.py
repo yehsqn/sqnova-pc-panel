@@ -938,6 +938,300 @@ def _has_msi_gpu() -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Direct Driverless USB HID RGB Engine (Razer 91B + SinoWealth 258A 0x0A/0x0B)
+# ---------------------------------------------------------------------------
+def _rgb_to_sinowealth_slot(r: int, g: int, b: int) -> int:
+    """Map 24-bit RGB to SinoWealth hardware color index (0=Red,1=Green,2=Yellow,3=Blue,4=Cyan,5=Purple,6=White)."""
+    mx = max(r, g, b)
+    mn = min(r, g, b)
+    if mx < 25:
+        return 6
+    sat = (mx - mn) / float(mx)
+    if sat < 0.22:
+        return 6  # White
+    h, _, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    deg = h * 360.0
+    if deg < 22 or deg >= 335:
+        return 0  # Red
+    if deg < 72:
+        return 2  # Yellow / Orange / Gold
+    if deg < 162:
+        return 1  # Green / Emerald
+    if deg < 208:
+        return 4  # Cyan / Ice Blue
+    if deg < 268:
+        return 3  # Royal Blue
+    return 5      # Purple / Pink / Magenta
+
+
+class DirectUsbHidRgbClient:
+    """Controls Razer (VID_1532) and SinoWealth (VID_258A) RGB devices directly via Win32 hid.dll without drivers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def supported_vid_pids(self) -> dict[str, str]:
+        """Return { 'VID:PID': 'razer_hid' | 'sinowealth_hid' } for currently attached controllable HID interfaces."""
+        if os.name != "nt":
+            return {}
+        found: dict[str, str] = {}
+        for item in self._enum_hid_interfaces():
+            vid, pid, fl = item["vid"], item["pid"], item["feat_len"]
+            key = f"{vid}:{pid}"
+            if vid == "1532" and fl == 91:
+                found[key] = "razer_hid"
+            elif vid == "258A" and fl == 42:
+                found[key] = "sinowealth_hid"
+        return found
+
+    @staticmethod
+    def _enum_hid_interfaces() -> list[dict[str, Any]]:
+        if os.name != "nt":
+            return []
+        from ctypes import wintypes as wt
+
+        hid = ctypes.windll.hid
+        setupapi = ctypes.windll.setupapi
+        kernel32 = ctypes.windll.kernel32
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+        class _IFACE(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("InterfaceClassGuid", _GUID), ("Flags", wt.DWORD), ("Reserved", ctypes.c_void_p)]
+
+        class _ATTR(ctypes.Structure):
+            _fields_ = [("Size", wt.ULONG), ("VendorID", wt.USHORT), ("ProductID", wt.USHORT), ("VersionNumber", wt.USHORT)]
+
+        class _CAPS(ctypes.Structure):
+            _fields_ = [
+                ("Usage", wt.USHORT), ("UsagePage", wt.USHORT),
+                ("InputReportByteLength", wt.USHORT), ("OutputReportByteLength", wt.USHORT),
+                ("FeatureReportByteLength", wt.USHORT), ("Reserved", wt.USHORT * 17),
+                ("NumberLinkCollectionNodes", wt.USHORT), ("NumberInputButtonCaps", wt.USHORT),
+                ("NumberInputValueCaps", wt.USHORT), ("NumberInputDataIndices", wt.USHORT),
+                ("NumberOutputButtonCaps", wt.USHORT), ("NumberOutputValueCaps", wt.USHORT),
+                ("NumberOutputDataIndices", wt.USHORT), ("NumberFeatureButtonCaps", wt.USHORT),
+                ("NumberFeatureValueCaps", wt.USHORT), ("NumberFeatureDataIndices", wt.USHORT),
+            ]
+
+        setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+        setupapi.SetupDiEnumDeviceInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_GUID), wt.DWORD, ctypes.POINTER(_IFACE)]
+        setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_IFACE), ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        guid = _GUID()
+        hid.HidD_GetHidGuid(ctypes.byref(guid))
+        hdev = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)
+        if not hdev or hdev in (-1, 0xFFFFFFFFFFFFFFFF):
+            return []
+
+        items: list[dict[str, Any]] = []
+        try:
+            idx = 0
+            cb_hdr = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            while True:
+                iface = _IFACE(cbSize=ctypes.sizeof(_IFACE))
+                if not setupapi.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(guid), idx, ctypes.byref(iface)):
+                    break
+                idx += 1
+                req = wt.DWORD(0)
+                setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(iface), None, 0, ctypes.byref(req), None)
+                if req.value == 0:
+                    continue
+                buf = ctypes.create_string_buffer(req.value)
+                ctypes.cast(buf, ctypes.POINTER(wt.DWORD))[0] = cb_hdr
+                if not setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(iface), buf, req.value, None, None):
+                    continue
+                path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+                plow = path.lower()
+                if "vid_1532" not in plow and "vid_258a" not in plow:
+                    continue
+                h = kernel32.CreateFileW(path, 0, 3, None, 3, 0, None)
+                if not h or h in (-1, 0xFFFFFFFFFFFFFFFF):
+                    continue
+                try:
+                    attr = _ATTR(Size=ctypes.sizeof(_ATTR))
+                    if not hid.HidD_GetAttributes(h, ctypes.byref(attr)):
+                        continue
+                    ppd = ctypes.c_void_p()
+                    feat_len = 0
+                    up = 0
+                    if hid.HidD_GetPreparsedData(h, ctypes.byref(ppd)):
+                        caps = _CAPS()
+                        hid.HidP_GetCaps(ppd, ctypes.byref(caps))
+                        feat_len = int(caps.FeatureReportByteLength)
+                        up = int(caps.UsagePage)
+                        hid.HidD_FreePreparsedData(ppd)
+                    if feat_len > 0:
+                        items.append(
+                            {
+                                "vid": f"{attr.VendorID:04X}",
+                                "pid": f"{attr.ProductID:04X}",
+                                "path": path,
+                                "feat_len": feat_len,
+                                "usage_page": up,
+                            }
+                        )
+                finally:
+                    kernel32.CloseHandle(h)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdev)
+        return items
+
+    @staticmethod
+    def _razer_send_packet(handle: Any, tx_id: int, cmd_class: int, cmd_id: int, args: list[int]) -> int:
+        from ctypes import wintypes as wt
+
+        hid = ctypes.windll.hid
+        hid.HidD_SetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        hid.HidD_GetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+
+        pkt = (ctypes.c_ubyte * 91)()
+        pkt[0] = 0x00
+        pkt[1] = 0x00
+        pkt[2] = tx_id & 0xFF
+        pkt[6] = len(args) & 0xFF
+        pkt[7] = cmd_class & 0xFF
+        pkt[8] = cmd_id & 0xFF
+        for i, val in enumerate(args[:80]):
+            pkt[9 + i] = val & 0xFF
+        crc = 0
+        for b in pkt[3:89]:
+            crc ^= b
+        pkt[89] = crc
+        if not hid.HidD_SetFeature(handle, pkt, 91):
+            return -1
+        time.sleep(0.012)
+        resp = (ctypes.c_ubyte * 91)()
+        if hid.HidD_GetFeature(handle, resp, 91):
+            return int(resp[1])
+        return 0x02
+
+    def apply_color(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        target: str = "all",
+        off: bool = False,
+        mode: str = "static",
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "devices": []}
+
+        from ctypes import wintypes as wt
+
+        hid = ctypes.windll.hid
+        kernel32 = ctypes.windll.kernel32
+        hid.HidD_SetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        with self._lock:
+            interfaces = self._enum_hid_interfaces()
+            updated: list[str] = []
+
+            # 1) Razer Direct USB HID (91-byte Feature Report)
+            for item in interfaces:
+                if item["vid"] != "1532" or item["feat_len"] != 91:
+                    continue
+                vid_pid = f"{item['vid']}:{item['pid']}"
+                model_name, known_cat = MODEL_PID_DB.get((item["vid"], item["pid"]), ("Razer RGB Cihazı", "mouse"))
+                if target == "keyboard" and known_cat != "keyboard":
+                    continue
+                if target == "mouse" and known_cat != "mouse":
+                    continue
+
+                h = kernel32.CreateFileW(item["path"], 0, 3, None, 3, 0, None)
+                if not h or h in (-1, 0xFFFFFFFFFFFFFFFF):
+                    continue
+                try:
+                    varstore = 0x01 if persist else 0x00
+                    if off or brightness <= 0:
+                        ext_args = [varstore, 0x00, 0x00, 0x00, 0x00, 0x00]
+                        cls_args = [varstore, 0x00, 0x00]
+                    else:
+                        ext_args = [varstore, 0x00, 0x01, 0x00, 0x00, 0x01, r & 0xFF, g & 0xFF, b & 0xFF]
+                        cls_args = [varstore, 0x00, 0x06, r & 0xFF, g & 0xFF, b & 0xFF]
+
+                    applied_this = False
+                    for tx in (0x1F, 0xFF, 0x3F):
+                        st = self._razer_send_packet(h, tx, 0x0F, 0x02, ext_args)
+                        if st == 0x02:
+                            applied_this = True
+                            break
+                    if not applied_this:
+                        st2 = self._razer_send_packet(h, 0xFF, 0x03, 0x01, cls_args)
+                        if st2 == 0x02:
+                            applied_this = True
+                    if applied_this and model_name not in updated:
+                        updated.append(model_name)
+                finally:
+                    kernel32.CloseHandle(h)
+
+            # 2) SinoWealth Direct USB HID (VID_258A: Report 0x0A 42B + 0x0B 127B + 0x0C 1921B)
+            sw_items = [it for it in interfaces if it["vid"] == "258A"]
+            if sw_items and target in ("all", "keyboard"):
+                by_len = {it["feat_len"]: it["path"] for it in sw_items}
+                if 42 in by_len:
+                    bri_step = 0 if (off or brightness <= 0 or (r == 0 and g == 0 and b == 0)) else max(1, min(4, int(round(brightness / 25.0))))
+                    slot = 7 if mode == "spectrum" else _rgb_to_sinowealth_slot(r, g, b)
+                    hw_mode = 0x06 if mode == "spectrum" else 0x01
+
+                    # Update 0x0B 42-slot RGB palette if present
+                    if 127 in by_len and not off:
+                        hb = kernel32.CreateFileW(by_len[127], 0, 3, None, 3, 0, None)
+                        if hb and hb not in (-1, 0xFFFFFFFFFFFFFFFF):
+                            try:
+                                pkt_b = (ctypes.c_ubyte * 127)()
+                                pkt_b[0] = 0x0B
+                                for i in range(1, 127, 3):
+                                    pkt_b[i], pkt_b[i + 1], pkt_b[i + 2] = r & 0xFF, g & 0xFF, b & 0xFF
+                                hid.HidD_SetFeature(hb, pkt_b, 127)
+                            finally:
+                                kernel32.CloseHandle(hb)
+
+                    # Update 0x0C per-key RGB buffer on one-shot static sync
+                    if 1921 in by_len and persist and not off:
+                        hc = kernel32.CreateFileW(by_len[1921], 0, 3, None, 3, 0, None)
+                        if hc and hc not in (-1, 0xFFFFFFFFFFFFFFFF):
+                            try:
+                                pkt_c = (ctypes.c_ubyte * 1921)()
+                                pkt_c[0] = 0x0C
+                                for i in range(1, 1921, 3):
+                                    pkt_c[i], pkt_c[i + 1], pkt_c[i + 2] = r & 0xFF, g & 0xFF, b & 0xFF
+                                hid.HidD_SetFeature(hc, pkt_c, 1921)
+                            finally:
+                                kernel32.CloseHandle(hc)
+
+                    ha = kernel32.CreateFileW(by_len[42], 0, 3, None, 3, 0, None)
+                    if ha and ha not in (-1, 0xFFFFFFFFFFFFFFFF):
+                        try:
+                            pkt_a = (ctypes.c_ubyte * 42)()
+                            pkt_a[0] = 0x0A
+                            pkt_a[1] = hw_mode
+                            pkt_a[2] = bri_step
+                            pkt_a[3] = 0x03
+                            pkt_a[4] = slot
+                            pkt_a[5] = r & 0xFF
+                            pkt_a[6] = g & 0xFF
+                            pkt_a[7] = b & 0xFF
+                            if hid.HidD_SetFeature(ha, pkt_a, 42):
+                                pid0 = sw_items[0]["pid"]
+                                kb_name = MODEL_PID_DB.get(("258A", pid0), ("SinoWealth RGB Klavye", "keyboard"))[0]
+                                updated.append(kb_name)
+                        finally:
+                            kernel32.CloseHandle(ha)
+
+            return {"ok": len(updated) > 0, "count": len(updated), "devices": updated}
+
+
 class PeripheralHub:
     """Auto-discovers keyboards, mice, and drivers, and runs live RGB effects across ecosystems."""
 
@@ -946,6 +1240,7 @@ class PeripheralHub:
         self._openrgb = OpenRGBMiniClient()
         self._steelseries = SteelSeriesGameSenseClient()
         self._logitech = LogitechLedClient()
+        self._direct_hid = DirectUsbHidRgbClient()
         self._scan_cache: dict[str, Any] = {"ts": 0.0, "data": None}
         self._effect_stop = threading.Event()
         self._effect_thread: threading.Thread | None = None
@@ -1096,8 +1391,11 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         logitech_installed = self._logitech.is_installed()
         orgb_controllers = self._openrgb.list_controllers() if openrgb_live else []
         orgb_ids = {c["vid_pid"] for c in orgb_controllers if c.get("vid_pid")}
+        direct_hid_ids = self._direct_hid.supported_vid_pids()
         for dev in devices:
-            if dev["id"] in orgb_ids:
+            if dev["id"] in direct_hid_ids:
+                dev["control"], dev["control_note"] = "direct_hid", "RGB kontrolü: Doğrudan USB HID (Sürücüsüz Aktif)"
+            elif dev["id"] in orgb_ids:
                 dev["control"], dev["control_note"] = "openrgb", "RGB kontrolü: OpenRGB"
             elif dev["vid"] == "1532" and chroma_live:
                 dev["control"], dev["control_note"] = "razer_chroma", "RGB kontrolü: Razer Chroma"
@@ -1154,6 +1452,16 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
 
         cfg = custom_cfg or {}
         bridges = {
+            "direct_hid": {
+                "name": "Doğrudan USB HID Sürücüsüz Köprü (Razer + SinoWealth)",
+                "available": len(direct_hid_ids) > 0,
+                "installed": True,
+                "status": (
+                    f"Aktif ({len(direct_hid_ids)} USB ekipman doğrudan bağlı)"
+                    if direct_hid_ids
+                    else "Uyumlu doğrudan HID cihaz bekleniyor"
+                ),
+            },
             "razer_chroma": {
                 "name": "Razer Chroma SDK",
                 "available": chroma_live,
@@ -1351,20 +1659,34 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         return {"ok": True, "launched": p.name}
 
     def _push_single_rgb(
-        self, r: int, g: int, b: int, brightness: int, target: str, off: bool = False, write_registry: bool = True
+        self,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int,
+        target: str,
+        off: bool = False,
+        write_registry: bool = True,
+        mode: str = "static",
     ) -> dict[str, Any]:
         chroma_res = self._chroma.apply_color(r, g, b, target=target, off=off)
+        direct_res = self._direct_hid.apply_color(
+            r, g, b, brightness=brightness, target=target, off=off, mode=mode, persist=write_registry
+        )
         if self._openrgb.is_available():
             openrgb_res = self._openrgb.apply_color(0 if off else r, 0 if off else g, 0 if off else b, target=target)
-            if openrgb_res.get("ok") and not openrgb_res.get("count"):
+            if openrgb_res.get("ok") and not openrgb_res.get("count") and not direct_res.get("ok"):
                 openrgb_res["error"] = "OpenRGB açık ama bu hedefe uyan RGB cihaz bulamadı."
         else:
             openrgb_res = {
                 "ok": False,
                 "count": 0,
                 "devices": [],
-                "error": "OpenRGB çalışmıyor" + ("" if _find_openrgb_exe() else " (kurulu değil)") + ".",
+                "error": "" if direct_res.get("ok") else ("OpenRGB çalışmıyor" + ("" if _find_openrgb_exe() else " (kurulu değil)") + "."),
             }
+        if direct_res.get("ok") and not chroma_res.get("ok"):
+            chroma_res.pop("error", None)
+
         out = (0, 0, 0) if off else (r, g, b)
         steel_res = self._steelseries.apply_color(*out, target=target)
         logi_res = self._logitech.apply_color(*out, target=target)
@@ -1374,12 +1696,14 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         results = (chroma_res, openrgb_res, steel_res, logi_res)
         hints = [str(res["error"]) for res in results if res.get("error")]
         changed = (
-            bool(chroma_res.get("ok"))
+            bool(direct_res.get("ok"))
+            or bool(chroma_res.get("ok"))
             or int(openrgb_res.get("count") or 0) > 0
             or bool(steel_res.get("ok"))
             or bool(logi_res.get("ok"))
         )
         summary = {
+            "direct_hid": direct_res,
             "razer_chroma": chroma_res,
             "openrgb": openrgb_res,
             "steelseries": steel_res,
@@ -1454,7 +1778,7 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
                 elif clean_mode == "spectrum":
                     rr, gg, bb = colorsys.hsv_to_rgb((phase % 1.0), 1.0, scale)
                     self._push_single_rgb(
-                        int(rr * 255), int(gg * 255), int(bb * 255), clean_bri, clean_target, off=False, write_registry=False
+                        int(rr * 255), int(gg * 255), int(bb * 255), clean_bri, clean_target, off=False, write_registry=False, mode="spectrum"
                     )
                     phase += 0.035
                     if self._effect_stop.wait(0.18):

@@ -942,7 +942,7 @@ def test_relay_server_http_ws_and_blocks_qr():
             async with httpx.AsyncClient(timeout=5.0) as client:
                 ping_off = await client.get(f"{base}/relay/ping")
                 assert ping_off.status_code == 200
-                assert ping_off.json() == {"ok": True, "pc_online": False}
+                assert ping_off.json()["pc_online"] is False
 
                 assert (await client.get(f"{base}/api/system")).status_code == 503
                 assert (await client.get(f"{base}/qr")).status_code == 403
@@ -954,8 +954,10 @@ def test_relay_server_http_ws_and_blocks_qr():
                         await ws.recv()
 
                 async with websockets.connect(f"{ws_base}/relay/agent?secret=secret123") as agent_ws:
+                    hello = json.loads(await agent_ws.recv())
+                    assert hello == {"t": "hello", "pc_id": None}  # legacy single-PC secret
                     ping_on = await client.get(f"{base}/relay/ping")
-                    assert ping_on.json() == {"ok": True, "pc_online": True}
+                    assert ping_on.json()["pc_online"] is True
 
                     req_task = asyncio.create_task(client.get(f"{base}/api/health"))
                     req_msg = json.loads(await asyncio.wait_for(agent_ws.recv(), timeout=5.0))
@@ -1365,6 +1367,7 @@ def test_relay_binary_ws_frame_forwarding():
         async def _exercise():
             ws_base = f"ws://127.0.0.1:{port}"
             async with websockets.connect(f"{ws_base}/relay/agent?secret=binsec") as agent_ws:
+                assert json.loads(await agent_ws.recv())["t"] == "hello"
                 async with websockets.connect(f"{ws_base}/ws/screen?token=abc") as client_ws:
                     open_msg = json.loads(await asyncio.wait_for(agent_ws.recv(), timeout=5.0))
                     assert open_msg["t"] == "ws_open"
@@ -1393,10 +1396,15 @@ def test_tray_app_helpers_and_icon_generation(tmp_path: Path, monkeypatch: pytes
     assert img.size == (64, 64)
     assert img.mode == "RGBA"
 
-    cfg_relay = PanelConfig(port=8765, relay_url="https://sqnova-pc-relay.onrender.com/")
-    assert tray_app._best_share_url(cfg_relay) == "https://sqnova-pc-relay.onrender.com"
+    from relay.ids import derive_pc_id
 
-    cfg_local = PanelConfig(port=8765)
+    cfg_relay = PanelConfig(port=8765, relay_url="https://sqnova-pc-relay.onrender.com/", relay_pc_secret="s" * 40)
+    assert tray_app._best_share_url(cfg_relay) == f"https://sqnova-pc-relay.onrender.com/pc/{derive_pc_id('s' * 40)}"
+
+    cfg_own = PanelConfig(port=8765, relay_url="https://my-relay.example.com", relay_secret="own")
+    assert tray_app._best_share_url(cfg_own) == "https://my-relay.example.com"
+
+    cfg_local = PanelConfig(port=8765, remote_access=False)
     assert tray_app._best_share_url(cfg_local) == "http://127.0.0.1:8765/qr"
 
     fake_startup = tmp_path / "Startup"
@@ -1804,3 +1812,167 @@ def test_openrgb_non_usb_devices_listed_and_admin_start(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(per, "_find_openrgb_exe", lambda: None)
     assert hub.start_openrgb_server(admin=True)["ok"] is False
+
+
+def test_device_approval_flow_and_revocation(test_env):
+    app, client, cfg = test_env
+    store = app.state.device_store
+    store._prompt = lambda *a, **k: None  # never pop a real dialog during tests
+    store._close_prompt = lambda title: None
+    remote = {"X-Forwarded-For": "203.0.113.7", "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1"}
+
+    # A device on the PC itself is approved immediately.
+    local_tok = client.post("/api/auth/login", json={"pin": cfg.pin}).json()["token"]
+    hdr = {"Authorization": f"Bearer {local_tok}"}
+
+    # A remote device must wait for approval.
+    from fastapi.testclient import TestClient
+    phone = TestClient(app)
+    res = phone.post("/api/auth/login", json={"pin": cfg.pin}, headers=remote)
+    assert res.status_code == 202 and res.json()["pending"] is True
+    rid = res.json()["request_id"]
+    assert phone.get(f"/api/auth/pending/{rid}").json()["status"] == "pending"
+    assert phone.get("/api/system").status_code == 401
+
+    # The already paired device sees and approves it.
+    pend = client.get("/api/devices", headers=hdr).json()["pending"]
+    assert pend and pend[0]["name"].startswith("iPhone")
+    assert client.post(f"/api/devices/pending/{rid}/approve", headers=hdr).json()["status"] == "approved"
+    got = phone.get(f"/api/auth/pending/{rid}").json()
+    assert got["status"] == "approved"
+    phone_tok = got["token"]
+    assert phone.get(f"/api/auth/pending/{rid}").status_code == 410  # token handed out once
+    phone_hdr = {"Authorization": f"Bearer {phone_tok}"}
+    assert phone.get("/api/system", headers=phone_hdr).status_code == 200
+
+    # Revoking the phone logs it out.
+    devices = client.get("/api/devices", headers=hdr).json()
+    phone_dev = next(d for d in devices["devices"] if d["id"] != devices["current"])
+    assert client.post(f"/api/devices/{phone_dev['id']}/revoke", headers=hdr).json()["ok"]
+    phone.cookies.clear()
+    assert phone.get("/api/system", headers=phone_hdr).status_code == 401
+
+
+def test_device_denied_legacy_tokens_and_settings_guard(test_env):
+    app, client, cfg = test_env
+    store = app.state.device_store
+    store._prompt = lambda *a, **k: None
+    store._close_prompt = lambda title: None
+    remote = {"X-Forwarded-For": "198.51.100.4"}
+
+    rid = client.post("/api/auth/login", json={"pin": cfg.pin}, headers=remote).json()["request_id"]
+    store.decide(rid, False)
+    assert client.get(f"/api/auth/pending/{rid}").status_code == 403
+
+    # Tokens from before device pairing still work until legacy sessions are revoked.
+    legacy = app.state.auth.create_session_token()
+    lh = {"Authorization": f"Bearer {legacy}"}
+    assert client.get("/api/system", headers=lh).status_code == 200
+    assert client.post("/api/devices/legacy/revoke", headers=lh).json()["ok"]
+    client.cookies.clear()
+    assert client.get("/api/system", headers=lh).status_code == 401
+
+    tok = client.post("/api/auth/login", json={"pin": cfg.pin}).json()["token"]
+    th = {"Authorization": f"Bearer {tok}", **remote}
+    assert client.post("/api/devices/settings", json={"require_device_approval": False}, headers=th).status_code == 403
+    assert cfg.require_device_approval is True
+
+
+def test_shared_relay_keeps_multiple_pcs_apart():
+    import asyncio
+    import base64
+    import json
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+    import websockets
+
+    from relay.ids import derive_pc_id
+    from relay.server import create_relay_app
+
+    relay_app = create_relay_app("")  # shared relay, no legacy secret
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = uvicorn.Server(uvicorn.Config(relay_app, host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    sec_home, sec_work = "h" * 43, "w" * 43
+    id_home, id_work = derive_pc_id(sec_home), derive_pc_id(sec_work)
+    try:
+        deadline = time.time() + 5.0
+        while not server.started and time.time() < deadline:
+            time.sleep(0.05)
+
+        async def answer(agent, body: bytes):
+            msg = json.loads(await asyncio.wait_for(agent.recv(), timeout=5.0))
+            assert msg["t"] == "http_req"
+            await agent.send(json.dumps({"t": "http_res", "id": msg["id"], "status": 200,
+                                         "headers": [["content-type", "text/plain"]],
+                                         "body_b64": base64.b64encode(body).decode()}))
+
+        async def run():
+            base, ws_base = f"http://127.0.0.1:{port}", f"ws://127.0.0.1:{port}"
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                # Short secrets are refused on the shared relay.
+                with pytest.raises(Exception):
+                    async with websockets.connect(f"{ws_base}/relay/agent?secret=short") as ws:
+                        await ws.recv()
+                # No PC chosen yet -> PC list page.
+                root = await client.get(f"{base}/")
+                assert root.status_code == 302 and root.headers["location"] == "/pcs"
+                assert "Bilgisayarlarım" in (await client.get(f"{base}/pcs")).text
+
+                async with websockets.connect(f"{ws_base}/relay/agent?secret={sec_home}") as home, \
+                        websockets.connect(f"{ws_base}/relay/agent?secret={sec_work}") as work:
+                    assert json.loads(await home.recv()) == {"t": "hello", "pc_id": id_home}
+                    assert json.loads(await work.recv()) == {"t": "hello", "pc_id": id_work}
+                    st = (await client.get(f"{base}/relay/status", params={"ids": f"{id_home},{id_work},{'0' * 20}"})).json()
+                    assert st["online"] == {id_home: True, id_work: True, "0" * 20: False}
+
+                    # /pc/<id>/... selects the PC via cookie and continues at the same path.
+                    sel = await client.get(f"{base}/pc/{id_work}/pair", params={"code": "abc"})
+                    assert sel.status_code == 302 and sel.headers["location"] == "/pair?code=abc"
+                    assert client.cookies.get("sq_pc") == id_work
+                    t = asyncio.create_task(client.get(f"{base}/api/health"))
+                    await answer(work, b"work-pc")
+                    assert (await t).text == "work-pc"
+
+                    await client.get(f"{base}/pc/{id_home}/")
+                    t = asyncio.create_task(client.get(f"{base}/api/health"))
+                    await answer(home, b"home-pc")
+                    assert (await t).text == "home-pc"
+
+        asyncio.run(run())
+    finally:
+        server.should_exit = True
+        th.join(timeout=3.0)
+
+
+def test_phone_apps_hub_and_direct_hid_rgb(test_env, monkeypatch: pytest.MonkeyPatch):
+    app, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    pa = client.get("/api/phone-apps")
+    assert pa.status_code == 200
+    body = pa.json()
+    assert "running" in body and "apps" in body
+    assert len(body["apps"]) >= 5
+
+    monkeypatch.setattr(
+        app.state.peripheral_hub._direct_hid,
+        "apply_color",
+        lambda *a, **kw: {"ok": True, "count": 2, "devices": ["Razer Mamba Elite", "RGB Mekanik Klavye (258A:002A)"]},
+    )
+    rgb = client.post(
+        "/api/peripherals/rgb",
+        json={"color_hex": "#00f5a0", "mode": "static", "brightness": 100, "target": "all", "sync_ui": True},
+    )
+    assert rgb.status_code == 200
+    assert rgb.json()["sync"]["changed"] is True
+    assert rgb.json()["sync"]["direct_hid"]["count"] == 2
+

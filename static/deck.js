@@ -324,9 +324,31 @@
     } catch (_) {}
   }
 
+  // Automatic weather: share the phone's GPS once per session (needs HTTPS, e.g. the relay address).
+  let phoneLocationAsked = false;
+  function reportPhoneLocationOnce() {
+    if (phoneLocationAsked || !window.isSecureContext || !navigator.geolocation) return Promise.resolve();
+    phoneLocationAsked = true;
+    return new Promise((resolve) => {
+      const done = () => resolve();
+      setTimeout(done, 8000);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          api("/api/desk/location", {
+            method: "POST",
+            body: JSON.stringify({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+          }).then(done, done);
+        },
+        done,
+        { enableHighAccuracy: false, timeout: 7000, maximumAge: 6 * 3600 * 1000 }
+      );
+    });
+  }
+
   async function loadWeather(force = false) {
     if (!force && deckState.weather) return;
     try {
+      await reportPhoneLocationOnce();
       deckState.weather = await api("/api/desk/weather");
       updateWeatherWidgets();
     } catch (_) {}
@@ -2330,7 +2352,7 @@
     try {
       const cfg = await api("/api/integrations/config");
       deckState.integrations = cfg;
-      $("int-weather-city").value = cfg.weather_city || "Istanbul";
+      $("int-weather-city").value = cfg.weather_city || "";
       $("int-ping-host").value = cfg.ping_host || "1.1.1.1";
       $("int-obs-enabled").checked = !!(cfg.obs && cfg.obs.enabled);
       $("int-obs-host").value = (cfg.obs && cfg.obs.host) || "127.0.0.1";
@@ -2485,7 +2507,7 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const body = {
-        weather_city: $("int-weather-city").value.trim() || "Istanbul",
+        weather_city: $("int-weather-city").value.trim(),
         ping_host: $("int-ping-host").value.trim() || "1.1.1.1",
         docker_enabled: $("int-docker-enabled").checked,
         obs: {

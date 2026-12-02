@@ -9,23 +9,105 @@ import json
 import subprocess
 from typing import Any
 
+import psutil
+
 from modules.screen_input import click_mouse, move_mouse_normalized, press_key_combo
 
 user32 = ctypes.windll.user32
+dwmapi = getattr(ctypes.windll, "dwmapi", None)
+kernel32 = ctypes.windll.kernel32
 
 SW_RESTORE = 9
 SW_MINIMIZE = 6
 SW_MAXIMIZE = 3
 WM_CLOSE = 0x0010
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+
+_FRIENDLY_PROC_NAMES = {
+    "chrome": "Google Chrome",
+    "brave": "Brave",
+    "msedge": "Microsoft Edge",
+    "firefox": "Firefox",
+    "explorer": "Dosya Gezgini",
+    "spotify": "Spotify",
+    "discord": "Discord",
+    "steam": "Steam",
+    "code": "VS Code",
+    "notepad": "Not Defteri",
+    "taskmgr": "Görev Yöneticisi",
+    "aimp3": "AIMP Müzik Çalar",
+    "aimp": "AIMP Müzik Çalar",
+    "vlc": "VLC Player",
+    "obs64": "OBS Studio",
+    "whatsapp": "WhatsApp",
+    "telegram": "Telegram",
+    "powershell": "PowerShell",
+    "windowsterminal": "Terminal",
+    "wt": "Terminal",
+}
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    if dwmapi is None:
+        return False
+    cloaked = ctypes.c_int(0)
+    res = dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd),
+        wintypes.DWORD(DWMWA_CLOAKED),
+        ctypes.byref(cloaked),
+        ctypes.sizeof(cloaked),
+    )
+    return res == 0 and cloaked.value != 0
+
+
+def get_window_bounds(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return visible (left, top, right, bottom) screen coordinates of an open window."""
+    if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+        return None
+    rect = wintypes.RECT()
+    if dwmapi is not None:
+        res = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(DWMWA_EXTENDED_FRAME_BOUNDS),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if res == 0 and (rect.right - rect.left) > 32 and (rect.bottom - rect.top) > 32:
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    if user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+        if (rect.right - rect.left) > 32 and (rect.bottom - rect.top) > 32:
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    return None
+
+
+def _force_foreground(hwnd: int) -> None:
+    """Reliably bring target window to foreground on Windows even from a background service."""
+    try:
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(wintypes.HWND(hwnd))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:
+        user32.SetForegroundWindow(wintypes.HWND(hwnd))
 
 
 def list_open_windows() -> list[dict[str, Any]]:
-    """Return visible top-level desktop windows with non-empty titles."""
+    """Return visible top-level desktop windows with process metadata."""
     windows: list[dict[str, Any]] = []
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
+        if not user32.IsWindowVisible(hwnd) or _is_window_cloaked(hwnd):
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
@@ -33,33 +115,47 @@ def list_open_windows() -> list[dict[str, Any]]:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if not title or title in ("Program Manager", "Settings", "Windows Input Experience"):
+        if not title or title in ("Program Manager", "Windows Input Experience", "Microsoft Text Input Application"):
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid_int = int(pid.value)
+        exe_name = ""
+        stem = ""
+        try:
+            exe_name = psutil.Process(pid_int).name()
+            stem = exe_name.rsplit(".", 1)[0].lower()
+        except Exception:
+            pass
+        app_name = _FRIENDLY_PROC_NAMES.get(stem) or (stem.capitalize() if stem else title[:24])
         windows.append(
             {
                 "hwnd": int(hwnd),
-                "pid": int(pid.value),
+                "pid": pid_int,
                 "title": title,
+                "app_name": app_name,
+                "exe": exe_name,
                 "minimized": bool(user32.IsIconic(hwnd)),
+                "maximized": bool(user32.IsZoomed(hwnd)),
+                "foreground": int(hwnd) == fg_hwnd,
             }
         )
         return True
 
     user32.EnumWindows(EnumWindowsProc(_callback), 0)
+    windows.sort(key=lambda w: (0 if w["foreground"] else (2 if w["minimized"] else 1)))
     return windows
 
 
 def control_window(hwnd: int, action: str) -> dict[str, Any]:
-    """Focus, minimize, maximize, or close a desktop window by HWND."""
+    """Focus, minimize, maximize, restore, or close a desktop window by HWND."""
     if not user32.IsWindow(hwnd):
         raise ValueError("Pencere artık açık değil.")
 
-    if action == "focus":
-        if user32.IsIconic(hwnd):
+    if action in ("focus", "restore"):
+        if user32.IsIconic(hwnd) or action == "restore":
             user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
+        _force_foreground(hwnd)
         return {"hwnd": hwnd, "action": action, "ok": True}
 
     if action == "minimize":
@@ -68,7 +164,7 @@ def control_window(hwnd: int, action: str) -> dict[str, Any]:
 
     if action == "maximize":
         user32.ShowWindow(hwnd, SW_MAXIMIZE)
-        user32.SetForegroundWindow(hwnd)
+        _force_foreground(hwnd)
         return {"hwnd": hwnd, "action": action, "ok": True}
 
     if action == "close":

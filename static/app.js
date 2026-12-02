@@ -24,6 +24,7 @@
     touchSensitivity: Number.isFinite(savedSens) ? Math.max(1.5, Math.min(8.0, savedSens)) : 4.5,
     dragLocked: false,
     screenTouchMode: "pad",
+    activeAppWindow: null,
     historyCpu: [],
     historyRam: [],
     historyGpu: [],
@@ -62,8 +63,16 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
   }
 
-  const TOKEN_KEY = `pc_panel_token_${location.origin}`;
+  // On the shared relay the active PC is chosen by the "sq_pc" cookie (set by /pc/<id>/).
+  // Sign-in is stored per PC, so one home-screen app can hold several computers.
+  const PC_ID = (() => {
+    const m = document.cookie.match(/(?:^|;\s*)sq_pc=([0-9a-f]{20})/);
+    return m ? m[1] : "";
+  })();
+  const PC_BASE = PC_ID ? `${location.origin}/pc/${PC_ID}` : location.origin;
+  const TOKEN_KEY = PC_ID ? `pc_panel_token_${location.origin}_${PC_ID}` : `pc_panel_token_${location.origin}`;
   const SAVED_PCS_KEY = "pc_panel_saved_pcs";
+  const isSamePc = (p) => (PC_ID ? p.pc_id === PC_ID : !p.pc_id && p.origin === location.origin);
 
   function getSavedToken() {
     try {
@@ -90,15 +99,16 @@
     try {
       const raw = localStorage.getItem(SAVED_PCS_KEY);
       const list = raw ? JSON.parse(raw) : [];
-      const filtered = Array.isArray(list) ? list.filter((p) => p.origin !== location.origin) : [];
+      const filtered = Array.isArray(list) ? list.filter((p) => !isSamePc(p)) : [];
       filtered.unshift({
         origin: location.origin,
+        pc_id: PC_ID || undefined,
         hostname: info.hostname || "Bilgisayar",
         mac: info.mac || "",
         ip: info.ip || location.hostname,
         lastConnected: new Date().toLocaleString("tr-TR"),
       });
-      localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(filtered.slice(0, 10)));
+      localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(filtered.slice(0, 20)));
     } catch (_) {}
   }
 
@@ -107,7 +117,7 @@
     try {
       const raw = localStorage.getItem(SAVED_PCS_KEY);
       const list = raw ? JSON.parse(raw) : [];
-      const filtered = Array.isArray(list) ? list.filter((p) => p.origin !== location.origin) : [];
+      const filtered = Array.isArray(list) ? list.filter((p) => !isSamePc(p)) : [];
       localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(filtered));
     } catch (_) {}
   }
@@ -190,27 +200,136 @@
     $("auth-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     initAppData();
+    suggestStableAddress();
+  }
+
+  // A phone that opened the panel through the home-network IP (http://192.168.x.x) loses it away from
+  // home: the browser keeps sign-in and the home-screen app per address. When a permanent relay
+  // address exists, offer to move this device there in one tap (same paired device, no new login).
+  function isLanOrigin() {
+    const h = (location.hostname || "").toLowerCase();
+    return h.startsWith("192.168.") || h.startsWith("10.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h);
+  }
+
+  async function moveToStableAddress(stableUrl) {
+    try {
+      const tok = await api("/api/auth/token");
+      location.href = `${stableUrl}/#pair_token=${encodeURIComponent(tok.token)}`;
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function suggestStableAddress() {
+    if (!isLanOrigin() || sessionStorage.getItem("sq_stable_dismissed")) return;
+    let st;
+    try {
+      st = await api("/api/remote/status");
+    } catch (_) {
+      return;
+    }
+    const stable =
+      (st && st.provider === "render_relay" && st.public_url) || (st && st.relay_configured && st.relay_url) || "";
+    if (!stable || document.getElementById("stable-banner")) return;
+    const bar = document.createElement("div");
+    bar.id = "stable-banner";
+    bar.className = "stable-banner";
+    bar.setAttribute("role", "status");
+    bar.innerHTML = `
+      <div class="stable-banner-text"><strong>Bu adres yalnızca ev ağında çalışır.</strong>
+        Telefonda her yerde açılsın diye kalıcı adrese geçin; ardından ana ekrana o adresten ekleyin.</div>
+      <div class="stable-banner-btns">
+        <button type="button" class="btn btn-sm btn-primary" data-act="go">Kalıcı adrese geç</button>
+        <button type="button" class="btn btn-sm" data-act="close" aria-label="Kapat">Sonra</button>
+      </div>`;
+    bar.querySelector('[data-act="go"]').addEventListener("click", () => moveToStableAddress(stable.replace(/\/+$/, "")));
+    bar.querySelector('[data-act="close"]').addEventListener("click", () => {
+      sessionStorage.setItem("sq_stable_dismissed", "1");
+      bar.remove();
+    });
+    document.body.appendChild(bar);
   }
 
   // Auth handlers
+  let pendingLogin = null; // { id, timer, deadline }
+
+  function showAuthError(msg) {
+    $("auth-error").textContent = msg;
+    $("auth-error").classList.remove("hidden");
+  }
+
+  function setAuthPending(on) {
+    $("auth-pending")?.classList.toggle("hidden", !on);
+    document.querySelector(".nx-auth-form")?.classList.toggle("hidden", on);
+    if (!on && pendingLogin) {
+      clearTimeout(pendingLogin.timer);
+      pendingLogin = null;
+    }
+  }
+
+  function finishLogin(res) {
+    if (res.token) saveToken(res.token);
+    state.allowShell = !!res.allow_shell;
+    $("pin-input").value = "";
+    setAuthPending(false);
+    showApp();
+  }
+
+  async function pollPendingLogin() {
+    if (!pendingLogin) return;
+    const left = Math.max(0, Math.round((pendingLogin.deadline - Date.now()) / 1000));
+    if ($("auth-pending-timer")) $("auth-pending-timer").textContent = `Kalan süre: ${left} sn`;
+    try {
+      const r = await fetch(`/api/auth/pending/${encodeURIComponent(pendingLogin.id)}`, { credentials: "same-origin" });
+      const data = await r.json().catch(() => ({}));
+      if (!pendingLogin) return;
+      if (r.ok && data.status === "approved") return finishLogin(data);
+      if (!r.ok) {
+        setAuthPending(false);
+        return showAuthError(data.detail || "Onay alınamadı. Tekrar deneyin.");
+      }
+    } catch (_) {
+      /* network hiccup: keep waiting */
+    }
+    if (pendingLogin) pendingLogin.timer = setTimeout(pollPendingLogin, 1500);
+  }
+
   async function handleLogin() {
     const pin = $("pin-input").value.trim();
     if (!pin) return;
     $("auth-error").classList.add("hidden");
     try {
-      const res = await api("/api/auth/login", {
+      // Not via api(): a 401 here means a wrong PIN, not an expired session.
+      const r = await fetch("/api/auth/login", {
         method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pin }),
       });
-      if (res.token) saveToken(res.token);
-      state.allowShell = !!res.allow_shell;
-      $("pin-input").value = "";
-      showApp();
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) return showAuthError(res.detail || "Giriş başarısız.");
+      if (res.pending) {
+        $("pin-input").value = "";
+        pendingLogin = { id: res.request_id, timer: null, deadline: Date.now() + (res.expires_in || 90) * 1000 };
+        setAuthPending(true);
+        return pollPendingLogin();
+      }
+      finishLogin(res);
     } catch (err) {
-      $("auth-error").textContent = err.message;
-      $("auth-error").classList.remove("hidden");
+      showAuthError(err.message || "Bağlantı hatası.");
     }
   }
+
+  $("auth-pending-cancel")?.addEventListener("click", () => setAuthPending(false));
+
+  // "My computers" entry points (shared relay only).
+  if (PC_ID) {
+    $("pcs-btn")?.classList.remove("hidden");
+    $("auth-pcs-link")?.classList.remove("hidden");
+  }
+  $("pcs-btn")?.addEventListener("click", () => {
+    location.href = "/pcs";
+  });
 
   $("login-btn").addEventListener("click", handleLogin);
   $("pin-input").addEventListener("keydown", (e) => {
@@ -224,26 +343,26 @@
   });
 
   // Tabs
+  function activateMainTab(target) {
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === target));
+    if (target === "tab-screen") {
+      if (!state.userPausedStream) startScreenStream();
+    } else if (state.streaming) {
+      stopScreenStream();
+    }
+    if (target === "tab-phoneapps") loadPhoneApps(false);
+    if (target === "tab-rgb") loadPeripherals(false);
+    if (target === "tab-files") loadFiles();
+    if (target === "tab-apps") {
+      loadProcesses();
+      loadWindows();
+    }
+    window.dispatchEvent(new CustomEvent("sqnova:tab-change", { detail: { tabId: target } }));
+  }
+
   document.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(target).classList.add("active");
-      if (target === "tab-screen") {
-        if (!state.userPausedStream) startScreenStream();
-      } else if (state.streaming) {
-        stopScreenStream();
-      }
-      if (target === "tab-rgb") loadPeripherals(false);
-      if (target === "tab-files") loadFiles();
-      if (target === "tab-apps") {
-        loadProcesses();
-        loadWindows();
-      }
-      window.dispatchEvent(new CustomEvent("sqnova:tab-change", { detail: { tabId: target } }));
-    });
+    btn.addEventListener("click", () => activateMainTab(btn.dataset.tab));
   });
 
   // WebSockets
@@ -860,6 +979,7 @@
           follow_cursor: state.followCursor,
           draw_cursor: false,
           cursor_sync: true,
+          window_hwnd: state.activeAppWindow ? Number(state.activeAppWindow.hwnd || 0) : 0,
         })
       );
     }
@@ -1004,10 +1124,162 @@
 
   bindSubTabs("data-media-panel", ["media-panel-remote", "media-panel-audio", "media-panel-power"]);
   bindSubTabs("data-files-panel", ["files-panel-mgr", "files-panel-clip"]);
-  bindSubTabs("data-apps-panel", ["apps-panel-telemetry", "apps-panel-apps", "apps-panel-wins", "apps-panel-procs", "apps-panel-shell"], (id) => {
+  bindSubTabs("data-apps-panel", ["apps-panel-telemetry", "apps-panel-apps", "apps-panel-wins", "apps-panel-procs", "apps-panel-shell", "apps-panel-devices"], (id) => {
     if (id === "apps-panel-wins") loadWindows();
     if (id === "apps-panel-procs") loadProcesses();
+    if (id === "apps-panel-devices") loadDevices();
   });
+
+  // ---- Paired devices & sessions ----
+  function relTime(sec) {
+    if (!sec) return "—";
+    const d = Math.max(0, Date.now() / 1000 - sec);
+    if (d < 90) return "şimdi";
+    if (d < 3600) return `${Math.round(d / 60)} dk önce`;
+    if (d < 86400) return `${Math.round(d / 3600)} saat önce`;
+    return `${Math.round(d / 86400)} gün önce`;
+  }
+
+  const VIA_LABEL = { qr: "QR kod", "pin-local": "Bu PC'den", pin: "PIN", "pin+pc": "PIN + PC onayı", "pin+device": "PIN + telefon onayı" };
+
+  function deviceRow(title, sub, actions) {
+    const row = document.createElement("div");
+    row.className = "device-row";
+    row.innerHTML = `<div class="device-meta"><div class="device-title"></div><div class="device-sub"></div></div><div class="device-btns"></div>`;
+    row.querySelector(".device-title").textContent = title;
+    row.querySelector(".device-sub").textContent = sub;
+    actions.forEach((a) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `btn btn-sm ${a.cls || ""}`;
+      b.textContent = a.label;
+      b.addEventListener("click", a.onClick);
+      row.querySelector(".device-btns").appendChild(b);
+    });
+    return row;
+  }
+
+  async function loadDevices() {
+    let data;
+    try {
+      data = await api("/api/devices");
+    } catch (_) {
+      return;
+    }
+    const list = $("devices-list");
+    const pend = $("devices-pending-list");
+    if (!list || !pend) return;
+    list.innerHTML = "";
+    pend.innerHTML = "";
+
+    $("devices-pending-card").classList.toggle("hidden", !data.pending.length);
+    $("devices-pending-dot")?.classList.toggle("hidden", !data.pending.length);
+    data.pending.forEach((p) => {
+      pend.appendChild(
+        deviceRow(p.name, `IP ${p.ip} • ${p.expires_in} sn içinde düşer`, [
+          { label: "İzin ver", cls: "btn-primary", onClick: () => decideDevice(p.id, "approve") },
+          { label: "Reddet", cls: "btn-danger", onClick: () => decideDevice(p.id, "deny") },
+        ])
+      );
+    });
+
+    data.devices.forEach((d) => {
+      const isMe = d.id === data.current;
+      const sub = `${isMe ? "Bu cihaz • " : ""}Son görülme: ${relTime(d.last_seen)} • ${VIA_LABEL[d.via] || d.via || ""} • IP ${d.ip || "—"}`;
+      list.appendChild(
+        deviceRow(d.name, sub, [
+          { label: "Adlandır", onClick: () => renameDevice(d) },
+          { label: isMe ? "Çıkış yap" : "Çıkar", cls: "btn-danger", onClick: () => revokeDevice(d, isMe) },
+        ])
+      );
+    });
+    if (data.legacy_sessions_allowed) {
+      list.appendChild(
+        deviceRow("Eski oturumlar", "Cihaz onayı gelmeden önce açılmış tüm oturumlar (cihaz bilgisi yok)", [
+          { label: "Hepsini kapat", cls: "btn-danger", onClick: () => revokeDevice({ id: "legacy", name: "Eski oturumlar" }, !data.current) },
+        ])
+      );
+    }
+    if (!list.children.length) list.innerHTML = `<div class="muted small">Kayıtlı cihaz yok.</div>`;
+
+    const tog = $("devices-approval-toggle");
+    if (tog) tog.checked = !!data.require_device_approval;
+    const badge = $("devices-approval-badge");
+    if (badge) {
+      badge.textContent = data.require_device_approval ? "Açık" : "Kapalı";
+      badge.classList.toggle("badge-ok", !!data.require_device_approval);
+    }
+  }
+
+  async function decideDevice(id, decision) {
+    try {
+      await api(`/api/devices/pending/${encodeURIComponent(id)}/${decision}`, { method: "POST" });
+      toast(decision === "approve" ? "Cihaza izin verildi" : "Cihaz reddedildi");
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadDevices();
+  }
+
+  async function renameDevice(d) {
+    const name = (window.prompt("Cihaz adı", d.name) || "").trim();
+    if (!name || name === d.name) return;
+    try {
+      await api(`/api/devices/${encodeURIComponent(d.id)}/rename`, { method: "POST", body: JSON.stringify({ name }) });
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadDevices();
+  }
+
+  async function revokeDevice(d, isMe) {
+    const ok = await confirmAction(
+      isMe ? "Çıkış yapılsın mı?" : "Cihaz çıkarılsın mı?",
+      isMe
+        ? "Bu cihazın oturumu kapanır. Tekrar bağlanmak için PIN ve onay gerekir."
+        : `"${d.name}" bu bilgisayarı artık kontrol edemez; açık bağlantıları hemen kapanır.`
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/devices/${encodeURIComponent(d.id)}/revoke`, { method: "POST" });
+      toast("Cihaz çıkarıldı");
+    } catch (err) {
+      toast(err.message, true);
+    }
+    if (isMe) {
+      clearSavedToken();
+      showAuth();
+      return;
+    }
+    loadDevices();
+  }
+
+  $("devices-refresh-btn")?.addEventListener("click", loadDevices);
+  $("devices-revoke-others-btn")?.addEventListener("click", async () => {
+    const ok = await confirmAction("Diğer cihazlar çıkarılsın mı?", "Bu cihaz dışındaki tüm cihazların ve eski oturumların erişimi hemen kapanır.");
+    if (!ok) return;
+    try {
+      const r = await api("/api/devices/revoke-others", { method: "POST" });
+      toast(`${r.revoked} cihaz çıkarıldı`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadDevices();
+  });
+  $("devices-approval-toggle")?.addEventListener("change", async (e) => {
+    try {
+      await api("/api/devices/settings", { method: "POST", body: JSON.stringify({ require_device_approval: e.target.checked }) });
+      toast(e.target.checked ? "Yeni cihaz onayı açık" : "Yeni cihaz onayı kapatıldı");
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      toast(err.message, true);
+    }
+    loadDevices();
+  });
+  // Surface approval requests from other devices while the panel is open.
+  setInterval(() => {
+    if (!$("app-view").classList.contains("hidden")) loadDevices();
+  }, 6000);
 
   $("stream-toggle").addEventListener("click", () => {
     if (state.streaming) {
@@ -3239,7 +3511,7 @@
     const host = (sys && sys.hostname) || "Bilgisayar";
     const mac = firstAdapter.mac || "-";
     const ip = firstAdapter.ip || location.hostname;
-    $("saved-pc-info").textContent = `${host} • ${location.origin} • MAC: ${mac}`;
+    $("saved-pc-info").textContent = `${host} • ${PC_BASE} • MAC: ${mac}`;
     upsertSavedPcProfile({ hostname: host, mac, ip });
   }
 
@@ -3255,7 +3527,7 @@
         return;
       }
     }
-    const link = `${location.origin}/#pair_token=${encodeURIComponent(token)}`;
+    const link = `${PC_BASE}/#pair_token=${encodeURIComponent(token)}`;
     try {
       await navigator.clipboard.writeText(link);
       toast("Kalıcı bağlantı kopyalandı");
@@ -3363,6 +3635,9 @@
       });
       const sync = res.sync || {};
       const activeEngines = [];
+      if (sync.direct_hid && sync.direct_hid.ok) {
+        activeEngines.push(`Doğrudan USB HID (${(sync.direct_hid.devices || []).join(" + ")})`);
+      }
       if (sync.razer_chroma && sync.razer_chroma.ok) {
         activeEngines.push(`Razer Chroma (${(sync.razer_chroma.endpoints || []).join("+")})`);
       }
@@ -3430,7 +3705,7 @@
             <div class="nx-dev-meta">
               <div class="nx-dev-title">${escapeHtml(d.model)}</div>
               ${subParts.length ? `<div class="nx-dev-sub">${subParts.map((x) => escapeHtml(String(x))).join(" • ")}</div>` : ""}
-              ${d.control_note ? `<div class="nx-dev-sub" style="color:${d.control === "openrgb" || d.control === "razer_chroma" ? "var(--ok, #00f5a0)" : "var(--warn, #fbbf24)"}">${escapeHtml(d.control_note)}</div>` : ""}
+              ${d.control_note ? `<div class="nx-dev-sub" style="color:${d.control === "direct_hid" || d.control === "openrgb" || d.control === "razer_chroma" ? "var(--ok, #00f5a0)" : "var(--warn, #fbbf24)"}">${escapeHtml(d.control_note)}</div>` : ""}
             </div>
             <span class="badge nx-dev-badge">${escapeHtml(catLabel)}</span>
           `;
@@ -3704,6 +3979,279 @@
     pushInputTuning();
   });
   $("tune-precision-chk")?.addEventListener("change", pushInputTuning);
+
+  // =========================================================================
+  // PHONE APP MODE — PC APPS AS NATIVE MOBILE APPS (tab-phoneapps)
+  // =========================================================================
+  let phoneAppsCache = { running: [], apps: [] };
+  const previewBlobUrls = [];
+
+  function clearPreviewBlobs() {
+    while (previewBlobUrls.length) {
+      try { URL.revokeObjectURL(previewBlobUrls.pop()); } catch (_) {}
+    }
+  }
+
+  async function loadWindowPreviewImg(hwnd, imgEl, placeholderEl) {
+    const token = getSavedToken();
+    try {
+      const res = await fetch(`/api/windows/${hwnd}/preview.jpg?width=380&t=${Date.now()}`, {
+        credentials: "same-origin",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      previewBlobUrls.push(url);
+      imgEl.onload = () => {
+        imgEl.classList.remove("hidden");
+        if (placeholderEl) placeholderEl.classList.add("hidden");
+      };
+      imgEl.src = url;
+    } catch (_) {}
+  }
+
+  function syncAppModeChrome() {
+    const active = !!(state.activeAppWindow && state.activeAppWindow.hwnd > 0);
+    $("app-mode-banner")?.classList.toggle("hidden", !active);
+    $("app-mode-navbar")?.classList.toggle("hidden", !active);
+    if (active && $("app-mode-title")) {
+      $("app-mode-title").textContent = state.activeAppWindow.app_name || state.activeAppWindow.title || "Uygulama";
+    }
+  }
+
+  function enterPhoneAppMode(hwnd, title, appName = "") {
+    const cleanHwnd = Number(hwnd || 0);
+    if (cleanHwnd <= 0) {
+      activateMainTab("tab-screen");
+      return;
+    }
+    state.activeAppWindow = { hwnd: cleanHwnd, title: title || "Uygulama", app_name: appName || title || "Uygulama" };
+    state.zoom = 1.0;
+    syncZoomControls();
+    syncTapModeButtons("left");
+    syncAppModeChrome();
+    activateMainTab("tab-screen");
+    if (state.streaming) pushScreenSettings(true);
+    toast(`${state.activeAppWindow.app_name} mobil uygulama modunda açıldı`);
+  }
+
+  function exitPhoneAppMode(goToLauncher = false) {
+    state.activeAppWindow = null;
+    state.screenRoi = { left: 0, top: 0, w: 1, h: 1, zoom: 1.0 };
+    syncAppModeChrome();
+    syncTapModeButtons("pad");
+    if (goToLauncher) {
+      activateMainTab("tab-phoneapps");
+    } else if (state.streaming) {
+      pushScreenSettings(true);
+    }
+  }
+
+  $("app-mode-back-btn")?.addEventListener("click", () => exitPhoneAppMode(true));
+  $("app-mode-exit-btn")?.addEventListener("click", () => {
+    exitPhoneAppMode(false);
+    toast("Tam masaüstü görünümüne dönüldü");
+  });
+  $("app-mode-max-btn")?.addEventListener("click", async () => {
+    if (!state.activeAppWindow) return;
+    await api(`/api/windows/${state.activeAppWindow.hwnd}/maximize`, { method: "POST" }).catch((e) => toast(e.message, true));
+    if (state.streaming) setTimeout(() => pushScreenSettings(true), 180);
+  });
+  $("app-mode-close-btn")?.addEventListener("click", async () => {
+    if (!state.activeAppWindow) return;
+    const h = state.activeAppWindow.hwnd;
+    await api(`/api/windows/${h}/close`, { method: "POST" }).catch((e) => toast(e.message, true));
+    toast("Uygulama kapatıldı");
+    exitPhoneAppMode(true);
+  });
+  $("app-nav-home-btn")?.addEventListener("click", () => exitPhoneAppMode(true));
+  $("app-nav-recents-btn")?.addEventListener("click", () => activateMainTab("tab-phoneapps"));
+
+  function makeAppMonogram(name) {
+    const words = String(name || "U").trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return String(words[0] || "U").slice(0, 2).toUpperCase();
+  }
+
+  function renderPhoneAppsLauncher() {
+    const q = ($("phoneapps-search")?.value || "").trim().toLocaleLowerCase("tr-TR");
+    const grid = $("phoneapps-launcher-grid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    const filtered = (phoneAppsCache.apps || []).filter((a) => !q || String(a.name || "").toLocaleLowerCase("tr-TR").includes(q));
+    if (!filtered.length) {
+      grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;">Eşleşen uygulama bulunamadı.</div>`;
+      return;
+    }
+    filtered.forEach((app) => {
+      const tile = document.createElement("button");
+      tile.type = "button";
+      tile.className = `nx-app-tile${app.running_hwnd ? " running" : ""}`;
+      tile.innerHTML = `
+        ${app.running_hwnd ? `<span class="nx-app-live-dot" title="Şu an açık"></span>` : ""}
+        <div class="nx-app-monogram">${escapeHtml(makeAppMonogram(app.name))}</div>
+        <span class="nx-app-lbl">${escapeHtml(app.name)}</span>
+      `;
+      tile.addEventListener("click", async () => {
+        toast(`${app.name} açılıyor...`);
+        try {
+          const res = await api("/api/phone-apps/launch", {
+            method: "POST",
+            body: JSON.stringify({
+              kind: app.kind,
+              target: app.target,
+              name: app.name,
+              hwnd: Number(app.running_hwnd || 0),
+            }),
+          });
+          if (res.hwnd && Number(res.hwnd) > 0) {
+            enterPhoneAppMode(res.hwnd, res.title, res.app_name || app.name);
+          } else {
+            exitPhoneAppMode(false);
+            activateMainTab("tab-screen");
+          }
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+      grid.appendChild(tile);
+    });
+  }
+
+  function renderPhoneAppsRunning() {
+    clearPreviewBlobs();
+    const grid = $("phoneapps-running-grid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    const running = phoneAppsCache.running || [];
+    if (!running.length) {
+      grid.innerHTML = `<div class="muted small">Şu an açık masaüstü penceresi yok. Aşağıdaki simgelerden bir uygulama başlatabilirsiniz.</div>`;
+      return;
+    }
+    running.forEach((w) => {
+      const card = document.createElement("div");
+      card.className = `nx-recent-card${w.foreground ? " is-fg" : ""}`;
+
+      const thumb = document.createElement("div");
+      thumb.className = "nx-recent-thumb";
+      const img = document.createElement("img");
+      img.className = "hidden";
+      img.alt = w.app_name || w.title;
+      const ph = document.createElement("span");
+      ph.className = "nx-recent-placeholder";
+      ph.textContent = w.minimized ? "Simge Durumunda" : (w.app_name || "Önizleme");
+      const badge = document.createElement("span");
+      badge.className = "nx-recent-badge";
+      badge.textContent = w.foreground ? "AKTİF" : (w.minimized ? "KÜÇÜLTÜLDÜ" : "AÇIK");
+      thumb.append(img, ph, badge);
+      thumb.addEventListener("click", async () => {
+        await api(`/api/windows/${w.hwnd}/focus`, { method: "POST" }).catch(() => {});
+        enterPhoneAppMode(w.hwnd, w.title, w.app_name);
+      });
+      if (!w.minimized) {
+        loadWindowPreviewImg(w.hwnd, img, ph);
+      }
+
+      const body = document.createElement("div");
+      body.className = "nx-recent-body";
+      body.innerHTML = `
+        <div class="nx-recent-app">${escapeHtml(w.app_name || w.title)}</div>
+        <div class="nx-recent-win">${escapeHtml(w.title)}</div>
+      `;
+
+      const btns = document.createElement("div");
+      btns.className = "nx-recent-btns";
+
+      const openAppBtn = document.createElement("button");
+      openAppBtn.type = "button";
+      openAppBtn.className = "btn btn-primary btn-sm";
+      openAppBtn.textContent = "Uygulama Gibi Aç";
+      openAppBtn.addEventListener("click", async () => {
+        await api(`/api/windows/${w.hwnd}/focus`, { method: "POST" }).catch(() => {});
+        enterPhoneAppMode(w.hwnd, w.title, w.app_name);
+      });
+
+      const maxBtn = document.createElement("button");
+      maxBtn.type = "button";
+      maxBtn.className = "btn btn-sm";
+      maxBtn.title = "Tam Ekran Yap";
+      maxBtn.textContent = "⛶";
+      maxBtn.addEventListener("click", async () => {
+        await api(`/api/windows/${w.hwnd}/maximize`, { method: "POST" }).catch((e) => toast(e.message, true));
+        loadPhoneApps(false);
+      });
+
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.className = "btn btn-sm";
+      minBtn.title = "Küçült";
+      minBtn.textContent = "—";
+      minBtn.addEventListener("click", async () => {
+        await api(`/api/windows/${w.hwnd}/minimize`, { method: "POST" }).catch((e) => toast(e.message, true));
+        loadPhoneApps(false);
+      });
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn btn-danger btn-sm";
+      closeBtn.title = "Kapat";
+      closeBtn.textContent = "✕";
+      closeBtn.addEventListener("click", async () => {
+        await api(`/api/windows/${w.hwnd}/close`, { method: "POST" }).catch((e) => toast(e.message, true));
+        if (state.activeAppWindow && state.activeAppWindow.hwnd === w.hwnd) {
+          state.activeAppWindow = null;
+          syncAppModeChrome();
+        }
+        setTimeout(() => loadPhoneApps(false), 250);
+      });
+
+      btns.append(openAppBtn, maxBtn, minBtn, closeBtn);
+      body.appendChild(btns);
+      card.append(thumb, body);
+      grid.appendChild(card);
+    });
+  }
+
+  async function loadPhoneApps(force = false) {
+    try {
+      const res = await api(`/api/phone-apps?refresh=${force ? 1 : 0}`);
+      phoneAppsCache = res || { running: [], apps: [] };
+      renderPhoneAppsRunning();
+      renderPhoneAppsLauncher();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("phoneapps-refresh-btn")?.addEventListener("click", () => loadPhoneApps(true));
+  $("phoneapps-desk-btn")?.addEventListener("click", () => {
+    exitPhoneAppMode(false);
+    activateMainTab("tab-screen");
+  });
+  $("phoneapps-search")?.addEventListener("input", renderPhoneAppsLauncher);
+  $("phoneapps-add-toggle")?.addEventListener("click", () => {
+    $("phoneapps-add-drawer")?.classList.toggle("hidden");
+  });
+  $("phoneapps-new-save")?.addEventListener("click", async () => {
+    const name = $("phoneapps-new-name")?.value.trim() || "";
+    const command = $("phoneapps-new-cmd")?.value.trim() || "";
+    if (!name || !command) {
+      toast("Uygulama adı ve komut girin", true);
+      return;
+    }
+    try {
+      await api("/api/apps", { method: "POST", body: JSON.stringify({ name, command }) });
+      $("phoneapps-new-name").value = "";
+      $("phoneapps-new-cmd").value = "";
+      $("phoneapps-add-drawer")?.classList.add("hidden");
+      toast("Uygulama başlangıç ekranına eklendi");
+      loadPhoneApps(false);
+      loadAppsAndShell();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 
   async function initAppData() {
     connectControlWs();

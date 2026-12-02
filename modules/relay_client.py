@@ -210,6 +210,12 @@ class RelayBridgeClient:
                                     msg = json.loads(raw)
                                     mtype = msg.get("t")
 
+                                    if mtype == "hello":
+                                        # Shared relay: this PC lives at <relay>/pc/<id>.
+                                        pc_id = str(msg.get("pc_id") or "")
+                                        if pc_id:
+                                            self._emit_status("connected", f"{self._relay_url}/pc/{pc_id}", None)
+                                        continue
                                     if mtype == "http_req":
                                         asyncio.create_task(
                                             self._handle_http(agent_ws, send_lock, http_client, msg)

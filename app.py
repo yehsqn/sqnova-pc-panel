@@ -33,10 +33,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from auth import SESSION_COOKIE_NAME, AuthManager
-from config import BASE_DIR, PanelConfig, load_config, save_config
+from config import BASE_DIR, DEFAULT_RELAY_URL, PanelConfig, effective_relay, load_config, save_config
 from modules.alerts import send_screen_alert
 from modules.apps_commands import (
     add_quick_app,
+    get_phone_app_hub,
+    launch_phone_app,
     launch_quick_app,
     open_or_focus_app,
     open_url_on_pc,
@@ -68,7 +70,10 @@ from modules.integrations import (
     control_docker_container,
     get_hacker_news,
     get_markets_crypto,
+    detect_pc_location,
     get_weather,
+    is_auto_city,
+    reverse_geocode,
     ha_get_states,
     ha_toggle_entity,
     list_docker_containers,
@@ -77,6 +82,7 @@ from modules.integrations import (
 )
 from modules.macros import delete_macro, execute_macro, upsert_macro
 from modules.mic_stream import list_input_devices, stream_microphone_pcm
+from modules.devices import PENDING_TTL_SECONDS, DeviceStore
 from modules.peripherals import PeripheralHub, set_input_tuning
 from modules.remote_tunnel import RemoteTunnelManager
 from modules.voice_commands import execute_voice_command
@@ -130,6 +136,15 @@ ROOT_LABELS = {
 
 class LoginRequest(BaseModel):
     pin: str = Field(..., min_length=1, max_length=32)
+    device_name: str = Field("", max_length=60)
+
+
+class DeviceRenameRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+
+
+class DeviceSettingsRequest(BaseModel):
+    require_device_approval: bool
 
 
 class MouseActionRequest(BaseModel):
@@ -267,6 +282,11 @@ class DeskTodosRequest(BaseModel):
     todos: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class LocationRequest(BaseModel):
+    lat: float = Field(..., ge=-90, le=90)
+    lon: float = Field(..., ge=-180, le=180)
+
+
 class IntegrationsConfigRequest(BaseModel):
     weather_city: str | None = None
     ping_host: str | None = None
@@ -327,6 +347,13 @@ class PeripheralDriverSaveRequest(BaseModel):
 
 class PeripheralDriverLaunchRequest(BaseModel):
     exe_path: str = Field(..., min_length=1, max_length=500)
+
+
+class PhoneAppLaunchRequest(BaseModel):
+    kind: str = Field("query", max_length=24)
+    target: str = Field("", max_length=500)
+    name: str = Field("", max_length=140)
+    hwnd: int = 0
 
 
 _PROXY_HEADER_NAMES = (
@@ -396,6 +423,16 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     """Build and configure the FastAPI application."""
     config = cfg or load_config()
     auth = AuthManager(config.pin, config.secret_key, config.session_ttl_seconds)
+
+    def _save_cfg() -> None:
+        if not os.environ.get("PANEL_SKIP_SAVE"):
+            save_config(config)
+
+    device_store = DeviceStore(config, save=_save_cfg)
+    auth.device_check = device_store.is_valid  # type: ignore[method-assign]
+    auth.device_touch = device_store.touch  # type: ignore[method-assign]
+    # Live websockets per device, so revoking a device also drops its open connections.
+    live_sockets: dict[str | None, set[WebSocket]] = {}
     control_lock = ControlLockManager()
     webhook_store = WebhookStore()
     peripheral_hub = PeripheralHub(config.peripherals)
@@ -405,8 +442,8 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         enabled=config.remote_access,
         cloudflared_token=config.cloudflared_token,
         fixed_public_url=config.public_url,
-        relay_url=config.relay_url,
-        relay_secret=config.relay_secret,
+        relay_url=effective_relay(config)[0],
+        relay_secret=effective_relay(config)[1],
     )
 
     app = FastAPI(title="PC Kontrol Paneli", version="1.0.0")
@@ -417,6 +454,30 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     app.state.tunnel = tunnel
     app.state.webhook_store = webhook_store
     app.state.peripheral_hub = peripheral_hub
+    app.state.device_store = device_store
+
+    def _track_ws(websocket: WebSocket) -> None:
+        _, did = auth.current_device(websocket)
+        for key in list(live_sockets):
+            live_sockets[key] = {w for w in live_sockets[key] if w.client_state.name != "DISCONNECTED"}
+        live_sockets.setdefault(did, set()).add(websocket)
+
+    async def _close_device_sockets(did: str | None) -> None:
+        for ws in list(live_sockets.pop(did, set())):
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+
+    def _set_session_cookie(resp: Response, request: Request, token: str) -> None:
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=config.session_ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+        )
 
     def require_user(request: Request) -> None:
         auth.require_auth(request)
@@ -676,23 +737,20 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         """One-click QR pairing endpoint using a startup-scoped token."""
         if not code or not secrets.compare_digest(code, app.state.pairing_code):
             return RedirectResponse(url="/?pair=invalid", status_code=302)
-        token = auth.create_session_token()
-        resp = RedirectResponse(url=f"/#pair_token={token}", status_code=302)
-        resp.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=token,
-            max_age=config.session_ttl_seconds,
-            httponly=True,
-            samesite="lax",
-            secure=_is_https_request(request),
+        did = await asyncio.to_thread(
+            device_store.add, "", request.headers.get("user-agent", ""), _client_ip(request), "qr"
         )
+        token = auth.create_session_token(did)
+        resp = RedirectResponse(url=f"/#pair_token={token}", status_code=302)
+        _set_session_cookie(resp, request, token)
         return resp
 
     @app.get("/api/auth/token", dependencies=[Depends(require_user)])
-    async def get_persistent_token() -> dict[str, Any]:
-        """Issue a fresh long-lived token for saving this PC on the phone."""
+    async def get_persistent_token(request: Request) -> dict[str, Any]:
+        """Issue a fresh long-lived token for saving this PC on the phone (same paired device)."""
+        _, did = auth.current_device(request)
         return {
-            "token": auth.create_session_token(),
+            "token": auth.create_session_token(did),
             "ttl_seconds": config.session_ttl_seconds,
         }
 
@@ -718,21 +776,112 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                 )
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Hatalı PIN.")
 
-        token = auth.create_session_token()
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=token,
-            max_age=config.session_ttl_seconds,
-            httponly=True,
-            samesite="lax",
-            secure=_is_https_request(request),
-        )
-        return {"ok": True, "token": token, "allow_shell": config.allow_shell}
+        ua = request.headers.get("user-agent", "")
+        ip = _client_ip(request)
+        local = _is_local_direct_request(request)
+        if local or not config.require_device_approval:
+            did = await asyncio.to_thread(device_store.add, payload.device_name, ua, ip, "pin-local" if local else "pin")
+            token = auth.create_session_token(did)
+            _set_session_cookie(response, request, token)
+            return {"ok": True, "token": token, "allow_shell": config.allow_shell}
+
+        try:
+            req = device_store.create_pending(payload.device_name, ua, ip)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {
+            "ok": True,
+            "pending": True,
+            "request_id": req["id"],
+            "device_name": req["name"],
+            "expires_in": PENDING_TTL_SECONDS,
+        }
+
+    @app.get("/api/auth/pending/{request_id}")
+    async def login_pending(request_id: str, request: Request, response: Response) -> dict[str, Any]:
+        """Polled by a device waiting for approval. The request id is a 192-bit secret."""
+        req = device_store.get_pending(request_id)
+        if req is None:
+            raise HTTPException(status_code=404, detail="İstek bulunamadı. Lütfen tekrar giriş yapın.")
+        st = req["status"]
+        if st == "pending":
+            return {"status": "pending", "expires_in": max(0, int(PENDING_TTL_SECONDS - (time.time() - req["created"])))}
+        if st == "denied":
+            raise HTTPException(status_code=403, detail="Bu cihaz bilgisayarda reddedildi.")
+        if st == "approved":
+            did = device_store.claim(request_id)
+            if did:
+                token = auth.create_session_token(did)
+                _set_session_cookie(response, request, token)
+                return {"status": "approved", "token": token, "allow_shell": config.allow_shell}
+        raise HTTPException(status_code=410, detail="Onay süresi doldu. Lütfen tekrar giriş yapın.")
 
     @app.post("/api/auth/logout")
-    async def logout(response: Response) -> dict[str, bool]:
+    async def logout(request: Request, response: Response) -> dict[str, bool]:
+        ok, did = auth.current_device(request)
+        if ok and did:
+            await asyncio.to_thread(device_store.revoke, did)
+            await _close_device_sockets(did)
         response.delete_cookie(SESSION_COOKIE_NAME)
         return {"ok": True}
+
+    # ---- Paired devices & sessions ----
+    @app.get("/api/devices", dependencies=[Depends(require_user)])
+    async def api_devices(request: Request) -> dict[str, Any]:
+        _, did = auth.current_device(request)
+        return {
+            "devices": device_store.list(),
+            "pending": device_store.list_pending(),
+            "current": did,
+            "legacy_sessions_allowed": config.legacy_sessions_allowed,
+            "require_device_approval": config.require_device_approval,
+        }
+
+    @app.post("/api/devices/{device_id}/revoke", dependencies=[Depends(require_user)])
+    async def api_device_revoke(device_id: str) -> dict[str, Any]:
+        if device_id == "legacy":
+            await asyncio.to_thread(device_store.revoke_legacy)
+            await _close_device_sockets(None)
+            return {"ok": True}
+        if not await asyncio.to_thread(device_store.revoke, device_id):
+            raise HTTPException(status_code=404, detail="Cihaz bulunamadı.")
+        await _close_device_sockets(device_id)
+        return {"ok": True}
+
+    @app.post("/api/devices/revoke-others", dependencies=[Depends(require_user)])
+    async def api_device_revoke_others(request: Request) -> dict[str, Any]:
+        _, did = auth.current_device(request)
+        others = [d["id"] for d in device_store.list() if d["id"] != did]
+        count = await asyncio.to_thread(device_store.revoke_all_except, did)
+        for other in others:
+            await _close_device_sockets(other)
+        await _close_device_sockets(None)
+        return {"ok": True, "revoked": count}
+
+    @app.post("/api/devices/{device_id}/rename", dependencies=[Depends(require_user)])
+    async def api_device_rename(device_id: str, payload: DeviceRenameRequest) -> dict[str, Any]:
+        if not await asyncio.to_thread(device_store.rename, device_id, payload.name):
+            raise HTTPException(status_code=404, detail="Cihaz bulunamadı.")
+        return {"ok": True}
+
+    @app.post("/api/devices/pending/{request_id}/{decision}", dependencies=[Depends(require_user)])
+    async def api_device_decide(request_id: str, decision: str) -> dict[str, Any]:
+        if decision not in ("approve", "deny"):
+            raise HTTPException(status_code=400, detail="Geçersiz karar.")
+        req = await asyncio.to_thread(device_store.decide, request_id, decision == "approve", "device")
+        if req is None:
+            raise HTTPException(status_code=404, detail="İstek bulunamadı veya süresi doldu.")
+        return {"ok": True, "status": req["status"]}
+
+    @app.post("/api/devices/settings", dependencies=[Depends(require_user)])
+    async def api_device_settings(payload: DeviceSettingsRequest, request: Request) -> dict[str, Any]:
+        # Turning approval OFF weakens security, so only allow it from the PC itself.
+        if not payload.require_device_approval and not _is_local_direct_request(request):
+            raise HTTPException(status_code=403, detail="Cihaz onayı yalnızca bu bilgisayarın kendisinden kapatılabilir.")
+        config.require_device_approval = payload.require_device_approval
+        await asyncio.to_thread(_save_cfg)
+        return {"ok": True, "require_device_approval": config.require_device_approval}
 
     @app.get("/api/system", dependencies=[Depends(require_user)])
     async def api_system() -> dict[str, Any]:
@@ -888,6 +1037,36 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             return await asyncio.to_thread(control_window, hwnd, action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/windows/{hwnd}/preview.jpg", dependencies=[Depends(require_user)])
+    async def api_window_preview(hwnd: int, width: int = 380) -> Response:
+        def _snap() -> bytes:
+            grab = grab_screen_raw(monitor_index=1, window_hwnd=int(hwnd))
+            data, _ = encode_screen_grab(grab, quality=46, max_width=max(180, min(800, int(width))), draw_cursor=False)
+            return data or b""
+
+        try:
+            jpeg = await asyncio.to_thread(_snap)
+            if not jpeg:
+                raise HTTPException(status_code=404, detail="Önizleme alınamadı")
+            return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        except ScreenCaptureError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/phone-apps", dependencies=[Depends(require_user)])
+    async def api_phone_apps(refresh: int = 0) -> dict[str, Any]:
+        return await asyncio.to_thread(get_phone_app_hub, config, bool(refresh))
+
+    @app.post("/api/phone-apps/launch", dependencies=[Depends(require_control_unlocked)])
+    async def api_phone_apps_launch(payload: PhoneAppLaunchRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                launch_phone_app, config, payload.kind, payload.target, payload.name, int(payload.hwnd)
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/clipboard", dependencies=[Depends(require_user)])
     async def api_clipboard_get() -> dict[str, str]:
@@ -1088,15 +1267,15 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         secret = payload.relay_secret.strip()
         if url and not url.startswith(("http://", "https://")):
             raise HTTPException(status_code=400, detail="Render URL 'https://' veya 'http://' ile başlamalıdır.")
-        if url and not secret:
-            raise HTTPException(status_code=400, detail="Render RELAY_SECRET değeri gereklidir.")
+        if url and url != DEFAULT_RELAY_URL and not secret:
+            raise HTTPException(status_code=400, detail="Kendi relay sunucunuz için RELAY_SECRET değeri gereklidir.")
         config.relay_url = url
         config.relay_secret = secret
-        if url and secret:
-            config.remote_access = True
+        config.remote_access = True
         if not os.environ.get("PANEL_SKIP_SAVE"):
             await asyncio.to_thread(save_config, config)
-        return await asyncio.to_thread(tunnel.configure_relay, url, secret)
+        eff_url, eff_secret, _ = effective_relay(config)
+        return await asyncio.to_thread(tunnel.configure_relay, eff_url, eff_secret)
 
     @app.post("/api/voice/command", dependencies=[Depends(require_control_unlocked)])
     async def api_voice_command(payload: VoiceCommandRequest) -> dict[str, Any]:
@@ -1236,8 +1415,28 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
 
     @app.get("/api/desk/weather", dependencies=[Depends(require_user)])
     async def api_desk_weather(city: str = "") -> dict[str, Any]:
-        target_city = (city or config.weather_city or "Istanbul").strip()
-        return await get_weather(target_city)
+        manual = (city or config.weather_city or "").strip()
+        if not is_auto_city(manual):
+            data = await get_weather(manual)
+            return {**data, "location_source": "manual"}
+        coords = config.weather_coords or {}
+        if coords.get("lat") is not None and time.time() - float(coords.get("ts", 0)) < 30 * 86400:
+            data = await get_weather("", coords=coords)
+            return {**data, "location_source": "phone"}
+        pc_loc = await detect_pc_location()
+        if pc_loc:
+            data = await get_weather("", coords=pc_loc)
+            return {**data, "location_source": pc_loc["source"]}
+        data = await get_weather("Istanbul")
+        return {**data, "location_source": "default"}
+
+    @app.post("/api/desk/location", dependencies=[Depends(require_user)])
+    async def api_desk_location(payload: LocationRequest) -> dict[str, Any]:
+        """The phone reports its GPS position for automatic weather (only used while the city is 'automatic')."""
+        name = await reverse_geocode(payload.lat, payload.lon)
+        config.weather_coords = {"lat": round(payload.lat, 3), "lon": round(payload.lon, 3), "name": name, "ts": int(time.time())}
+        await asyncio.to_thread(_save_cfg)
+        return {"ok": True, "name": name}
 
     @app.get("/api/desk/ai-sessions", dependencies=[Depends(require_user)])
     async def api_desk_ai_sessions() -> dict[str, Any]:
@@ -1294,8 +1493,9 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
 
     @app.put("/api/integrations/config", dependencies=[Depends(require_user)])
     async def api_integrations_config_put(payload: IntegrationsConfigRequest) -> dict[str, Any]:
-        if payload.weather_city is not None and payload.weather_city.strip():
-            config.weather_city = payload.weather_city.strip()[:60]
+        if payload.weather_city is not None:
+            # Empty (or "otomatik") switches the weather widget to automatic location.
+            config.weather_city = "" if is_auto_city(payload.weather_city) else payload.weather_city.strip()[:60]
         if payload.ping_host is not None and payload.ping_host.strip():
             config.ping_host = payload.ping_host.strip()[:64]
 
@@ -1486,6 +1686,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         if not auth.is_websocket_authenticated(websocket):
             await websocket.close(code=4401)
             return
+        _track_ws(websocket)
 
         await websocket.accept()
 
@@ -1583,6 +1784,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         if not auth.is_websocket_authenticated(websocket):
             await websocket.close(code=4401)
             return
+        _track_ws(websocket)
 
         await websocket.accept()
         settings = {
@@ -1598,6 +1800,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             "follow_cursor": False,
             "draw_cursor": True,
             "cursor_sync": False,
+            "window_hwnd": 0,
         }
         max_in_flight = 4
         in_flight = 0
@@ -1666,6 +1869,8 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     settings["draw_cursor"] = bool(msg["draw_cursor"])
                 if "cursor_sync" in msg:
                     settings["cursor_sync"] = bool(msg["cursor_sync"])
+                if "window_hwnd" in msg:
+                    settings["window_hwnd"] = max(0, int(msg.get("window_hwnd") or 0))
 
         recv_task = asyncio.create_task(receiver())
         cursor_task = asyncio.create_task(cursor_sync())
@@ -1678,6 +1883,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                 "cx": settings["cx"] if zoomed else 0.5,
                 "cy": settings["cy"] if zoomed else 0.5,
                 "follow_cursor": settings["follow_cursor"] and zoomed,
+                "window_hwnd": int(settings["window_hwnd"]),
             }
 
         def _grab_at(not_before: float, params: dict[str, Any]):
@@ -1728,7 +1934,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
 
                 eff_q = max(24, int(round(settings["quality"] * (0.72 + 0.28 * adaptive_scale))))
                 eff_w = max(640, int(round(settings["width"] * (0.78 + 0.22 * adaptive_scale))))
-                key = (eff_q, eff_w, settings["monitor"], settings["draw_cursor"])
+                key = (eff_q, eff_w, settings["monitor"], settings["draw_cursor"], settings["window_hwnd"])
                 now = time.monotonic()
                 # Skip unchanged frames, but refresh at least every 1.5 s and after any setting change.
                 force = key != settings_key or now - last_sent_at > 1.5
@@ -1779,6 +1985,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
         if not auth.is_websocket_authenticated(websocket):
             await websocket.close(code=4401)
             return
+        _track_ws(websocket)
 
         await websocket.accept()
         dev_param = websocket.query_params.get("device")
