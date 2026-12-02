@@ -94,6 +94,7 @@ from modules.screen_input import (
     capture_screen_jpeg,
     click_mouse,
     list_monitors,
+    mouse_button,
     move_mouse_normalized,
     move_mouse_relative,
     press_key_combo,
@@ -1426,6 +1427,16 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                         click_mouse(btn, False)
                 elif mtype == "mouse_scroll":
                     scroll_mouse(int(msg.get("delta", 0)))
+                elif mtype == "mouse_down":
+                    mouse_button(str(msg.get("button", "left")), True)
+                elif mtype == "mouse_up":
+                    mouse_button(str(msg.get("button", "left")), False)
+                elif mtype == "move_abs":
+                    move_mouse_normalized(
+                        float(msg.get("nx", 0.5)),
+                        float(msg.get("ny", 0.5)),
+                        int(msg.get("monitor", 1)),
+                    )
                 elif mtype == "tap_screen":
                     nx = float(msg.get("nx", 0.5))
                     ny = float(msg.get("ny", 0.5))
@@ -1442,10 +1453,20 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
                     txt = str(msg.get("text", ""))
                     if txt:
                         await asyncio.to_thread(type_unicode_text, txt)
+                elif mtype == "key_press":
+                    key = str(msg.get("key", ""))
+                    if key:
+                        try:
+                            await asyncio.to_thread(press_key_combo, key)
+                        except ValueError:
+                            pass
                 elif mtype == "key_combo":
                     combo = str(msg.get("combo", ""))
                     if combo:
-                        await asyncio.to_thread(press_key_combo, combo)
+                        try:
+                            await asyncio.to_thread(press_key_combo, combo)
+                        except ValueError:
+                            pass
         except WebSocketDisconnect:
             pass
         except Exception:
