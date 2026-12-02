@@ -271,6 +271,22 @@ def _draw_cursor_on_image(img: Image.Image, mon: dict[str, Any], left: int, top:
     draw.polygon(poly, fill=(255, 255, 255), outline=(15, 23, 42))
 
 
+_MON_CACHE: dict[str, Any] = {"ts": 0.0, "mons": []}
+
+
+def _cached_monitors() -> list[dict[str, int]]:
+    now = time.monotonic()
+    if now - _MON_CACHE["ts"] < 4.0 and _MON_CACHE["mons"]:
+        return _MON_CACHE["mons"]
+    try:
+        mons = [dict(m) for m in _get_mss().monitors]
+        _MON_CACHE["mons"] = mons
+        _MON_CACHE["ts"] = now
+        return mons
+    except Exception:
+        return _MON_CACHE["mons"]
+
+
 def capture_screen_frame(
     monitor_index: int = 1,
     quality: int = 60,
@@ -288,17 +304,30 @@ def capture_screen_frame(
     if idx >= len(sct.monitors):
         idx = 0
     mon = sct.monitors[idx]
+
+    if follow_cursor and zoom > 1.02:
+        cx, cy = get_cursor_normalized(idx)
+
+    left, top, right, bottom, roi = compute_zoom_roi(mon["width"], mon["height"], zoom=zoom, cx=cx, cy=cy)
+    crop_w = max(1, right - left)
+    crop_h = max(1, bottom - top)
+    grab_rect = (
+        {"left": mon["left"] + left, "top": mon["top"] + top, "width": crop_w, "height": crop_h}
+        if roi["zoom"] > 1.02
+        else mon
+    )
+
     try:
-        raw = sct.grab(mon)
+        raw = sct.grab(grab_rect)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except ScreenShotError:
         _get_mss(reset=True)
         try:
             bbox = (
-                mon["left"],
-                mon["top"],
-                mon["left"] + mon["width"],
-                mon["top"] + mon["height"],
+                grab_rect["left"],
+                grab_rect["top"],
+                grab_rect["left"] + grab_rect["width"],
+                grab_rect["top"] + grab_rect["height"],
             )
             img = ImageGrab.grab(bbox=bbox, all_screens=True)
         except Exception as exc:
@@ -306,24 +335,19 @@ def capture_screen_frame(
                 "Ekran görüntüsü alınamıyor (bilgisayar kilitli veya masaüstü oturumu kapalı olabilir)."
             ) from exc
 
-    if follow_cursor and zoom > 1.02:
-        cx, cy = get_cursor_normalized(idx)
-
-    left, top, right, bottom, roi = compute_zoom_roi(img.width, img.height, zoom=zoom, cx=cx, cy=cy)
-    crop_w = max(1, right - left)
-    crop_h = max(1, bottom - top)
-    if roi["zoom"] > 1.02:
-        img = img.crop((left, top, right, bottom))
-
     if max_width > 0 and img.width > max_width:
         ratio = max_width / img.width
-        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR, reducing_gap=2.0)
+        target_size = (max_width, max(1, int(img.height * ratio)))
+        if quality <= 42:
+            img = img.resize(target_size, Image.Resampling.NEAREST)
+        else:
+            img = img.resize(target_size, Image.Resampling.BILINEAR, reducing_gap=1.6)
 
     if draw_cursor:
         _draw_cursor_on_image(img, mon, left, top, crop_w, crop_h)
 
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling="4:2:0")
+    img.save(buf, format="JPEG", quality=max(20, min(quality, 95)), optimize=False, subsampling=2)
     return buf.getvalue(), roi
 
 
@@ -352,16 +376,61 @@ def capture_screen_jpeg(
 
 
 def get_cursor_state(monitor_index: int = 1) -> tuple[float, float, int, int]:
-    """Return (nx, ny, monitor_width, monitor_height) for instant client-side cursor sync."""
-    nx, ny = get_cursor_normalized(monitor_index)
+    """Return (nx, ny, monitor_width, monitor_height) using cached bounds for sub-ms cursor sync."""
+    pt = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return 0.5, 0.5, 1920, 1080
+    mons = _cached_monitors()
+    if not mons:
+        return 0.5, 0.5, 1920, 1080
+    idx = monitor_index if 0 <= monitor_index < len(mons) else 1
+    if idx >= len(mons):
+        idx = 0
+    mon = mons[idx]
+    mw = max(1, int(mon["width"]))
+    mh = max(1, int(mon["height"]))
+    nx = max(0.0, min(1.0, float((pt.x - mon["left"]) / max(1, mw - 1))))
+    ny = max(0.0, min(1.0, float((pt.y - mon["top"]) / max(1, mh - 1))))
+    return nx, ny, mw, mh
+
+
+def sample_screen_ambient_hex(monitor_index: int = 1) -> str:
+    """Sample dominant vibrant screen color as #RRGGBB for hardware Ambilight RGB sync."""
     try:
-        mons = _get_mss().monitors
-        idx = monitor_index if 0 <= monitor_index < len(mons) else 1
-        if idx >= len(mons):
+        sct = _get_mss()
+        idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+        if idx >= len(sct.monitors):
             idx = 0
-        return nx, ny, int(mons[idx]["width"]), int(mons[idx]["height"])
+        raw = sct.grab(sct.monitors[idx])
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").resize(
+            (24, 14), Image.Resampling.NEAREST
+        )
+        r_sum = g_sum = b_sum = w_sum = 0.0
+        for r, g, b in img.getdata():
+            mx = max(r, g, b)
+            mn = min(r, g, b)
+            sat = (mx - mn) / 255.0
+            lum = mx / 255.0
+            weight = 0.25 + sat * 2.4 + lum * 0.35
+            r_sum += r * weight
+            g_sum += g * weight
+            b_sum += b * weight
+            w_sum += weight
+        if w_sum <= 0:
+            return "#00f5a0"
+        rr = max(0, min(255, int(round(r_sum / w_sum))))
+        gg = max(0, min(255, int(round(g_sum / w_sum))))
+        bb = max(0, min(255, int(round(b_sum / w_sum))))
+        # Boost dull grey averages slightly so keyboard/mouse LEDs look vivid
+        peak = max(rr, gg, bb, 1)
+        if peak < 140:
+            boost = min(2.0, 175.0 / peak)
+            rr = min(255, int(rr * boost))
+            gg = min(255, int(gg * boost))
+            bb = min(255, int(bb * boost))
+        return f"#{rr:02x}{gg:02x}{bb:02x}"
     except Exception:
-        return nx, ny, 1920, 1080
+        return "#00f5a0"
 
 
 class _CursorPoint(ctypes.Structure):
