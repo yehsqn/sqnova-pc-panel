@@ -78,6 +78,17 @@ def test_account_service_register_login_sessions_and_link_codes():
     _run(scenario())
 
 
+def test_database_url_kinds_and_turso_token(monkeypatch):
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    assert Database("").kind == "sqlite"
+    assert Database("postgresql://u:p@h/db").kind == "pg"
+    turso = Database("libsql://sqnova-relay-ekip.turso.io?authToken=qtoken")
+    assert turso.kind == "libsql"
+    assert turso._libsql_target() == ("libsql://sqnova-relay-ekip.turso.io", "qtoken")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "envtoken")
+    assert turso._libsql_target() == ("libsql://sqnova-relay-ekip.turso.io", "envtoken")
+
+
 def test_rate_limiter_blocks_after_failures():
     from relay.accounts import RateLimiter
 

@@ -43,9 +43,9 @@ Hesap sistemi bunu kökten çözer: giriş, kullanılan uygulamanın (PWA) **iç
 
 ## 4. Veritabanı
 
-**Sağlayıcı önerisi: Neon (ücretsiz PostgreSQL).** Render'ın ücretsiz Postgres'i 30 günde silinir; Supabase de uygundur.
+**Sağlayıcı: Turso (libSQL, ücretsiz plan).** SQL SQLite lehçesinde; yerel testlerle aynı şema kullanılır. Render'da `DATABASE_URL=libsql://…` ve `TURSO_AUTH_TOKEN` tanımlanır. (PostgreSQL desteği de kodda duruyor.)
 
-Erişim: SQLAlchemy 2 (async) — üretimde `asyncpg`, testlerde `aiosqlite`. Şema açılışta basit SQL migration'larla kurulur.
+Erişim: `relay/db.py` — üretimde `libsql`, yerelde/testlerde standart `sqlite3`. Şema açılışta `CREATE TABLE IF NOT EXISTS` ile kurulur.
 
 | Tablo | Alanlar |
 |---|---|
@@ -150,7 +150,7 @@ Her aşama ayrı commit; 1–3 birlikte canlıya çıkar (tek başına anlamlı 
 
 ## 12. Karar bekleyen sorular
 
-1. **Veritabanı:** Neon mu (önerilen), Supabase mi?
+1. ~~Veritabanı~~ → **Turso** seçildi.
 2. **E-posta doğrulama / şifre sıfırlama** şimdi mi (e-posta servisi gerekir), 7. aşamada mı?
 3. **PC ekleme:** 6 haneli kod (önerilen) mi, yoksa PC'de e-posta/şifre girerek mi?
 4. **Yerel PIN yedeği** hesaba bağlı PC'lerde açık kalsın mı?

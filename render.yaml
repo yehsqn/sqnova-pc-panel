@@ -9,7 +9,10 @@ services:
     envVars:
       - key: RELAY_SECRET
         generateValue: true
-      # Neon/Supabase PostgreSQL connection string (postgresql://...?sslmode=require).
-      # Render's free disk is wiped on every deploy, so accounts need an external database.
+      # Turso database URL (libsql://<db>-<org>.turso.io). Render's free disk is wiped
+      # on every deploy, so accounts need an external database.
       - key: DATABASE_URL
+        sync: false
+      # Turso database token (turso db tokens create <db>), never committed.
+      - key: TURSO_AUTH_TOKEN
         sync: false

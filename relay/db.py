@@ -1,4 +1,8 @@
-"""Tiny database layer for the relay: SQLite locally/in tests, PostgreSQL (Neon) in production.
+"""Tiny database layer for the relay: SQLite locally/in tests, Turso (libSQL) or PostgreSQL in production.
+
+- ``sqlite:///path`` or empty      -> local SQLite file (``sqlite:///:memory:`` in tests)
+- ``libsql://<db>.turso.io``        -> Turso; token from ``TURSO_AUTH_TOKEN`` (or ``?authToken=``)
+- ``postgres://`` / ``postgresql://`` -> PostgreSQL (Neon, Supabase)
 
 SQL is written once with ``?`` placeholders and translated for psycopg. Calls are
 synchronous and run in a worker thread, guarded by a lock; relay traffic is small
@@ -8,9 +12,11 @@ and session lookups are cached in memory by the account service.
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import threading
 from typing import Any
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS users (
@@ -48,11 +54,24 @@ def normalize_database_url(url: str | None) -> str:
 
 
 class Database:
-    def __init__(self, url: str | None = None) -> None:
+    def __init__(self, url: str | None = None, auth_token: str | None = None) -> None:
         self.url = normalize_database_url(url)
-        self.kind = "pg" if self.url.startswith(("postgres://", "postgresql://")) else "sqlite"
+        if self.url.startswith(("postgres://", "postgresql://")):
+            self.kind = "pg"
+        elif self.url.startswith(("libsql://", "https://", "wss://")):
+            self.kind = "libsql"
+        else:
+            self.kind = "sqlite"
+        self._auth_token = auth_token
         self._lock = threading.Lock()
         self._conn: Any = None
+
+    def _libsql_target(self) -> tuple[str, str]:
+        """Split `?authToken=` out of the URL; TURSO_AUTH_TOKEN wins when both are set."""
+        parts = urlsplit(self.url)
+        query_token = (parse_qs(parts.query).get("authToken") or [""])[0]
+        token = (self._auth_token or os.environ.get("TURSO_AUTH_TOKEN") or query_token).strip()
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")), token
 
     # -- connection -----------------------------------------------------
     def _connect(self) -> Any:
@@ -60,6 +79,12 @@ class Database:
             import psycopg  # imported lazily: only needed on Render
 
             return psycopg.connect(self.url, autocommit=True)
+        if self.kind == "libsql":
+            import libsql  # imported lazily: only needed on Render
+
+            url, token = self._libsql_target()
+            # isolation_level=None -> every statement commits on its own, like the Postgres path.
+            return libsql.connect(url, auth_token=token, isolation_level=None)
         path = self.url.split("sqlite:///", 1)[-1] if self.url.startswith("sqlite:///") else ":memory:"
         conn = sqlite3.connect(path or ":memory:", check_same_thread=False, isolation_level=None)
         if path not in ("", ":memory:"):
@@ -82,8 +107,13 @@ class Database:
                         return cur.fetchall()
                     return cur.rowcount
                 except Exception as exc:
-                    # Dropped Postgres connections (Neon scales to zero) are retried once.
-                    if self.kind == "pg" and attempt == 0 and _is_connection_error(exc):
+                    # Dropped remote connections (Neon scales to zero, Turso streams expire)
+                    # are retried once on a fresh connection. A retried INSERT that had in fact
+                    # landed fails on its primary key, which callers already handle.
+                    retryable = (self.kind == "pg" and _is_connection_error(exc)) or (
+                        self.kind == "libsql" and not is_unique_violation(exc)
+                    )
+                    if attempt == 0 and retryable:
                         try:
                             self._conn.close()
                         except Exception:
