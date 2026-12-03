@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png?v=sqnova20" />
   <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-512.png?v=sqnova20" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png?v=sqnova20" />
-  <link rel="stylesheet" href="/static/style.css?v=sqnova22" />
+  <link rel="stylesheet" href="/static/style.css?v=sqnova24" />
 </head>
 <body>
   <!-- AUTH GATE -->
@@ -430,53 +430,112 @@
              ========================================================= -->
         <section id="tab-rgb" class="tab-panel">
           <div class="nx-studio-grid">
-            <!-- Sol Sütun: Canlı Klavye + Mouse Görselleştirici & Tek Tık RGB Eşitleme -->
+            <!-- Sol Sütun: Canlı Kasa + Ekipman Görselleştirici & Tek Tık RGB Eşitleme -->
             <div class="card nx-rgb-stage">
               <div class="card-header">
                 <div>
                   <span class="nx-section-kicker">UNIFIED RGB SYNC ENGINE</span>
-                  <h2 class="nx-card-h2">Klavye &amp; Mouse Ortak Renk Stüdyosu</h2>
+                  <h2 class="nx-card-h2">Kasa &amp; Ekipman Renk Stüdyosu</h2>
                 </div>
                 <span id="rgb-sync-badge" class="badge badge-ok">Hazır</span>
               </div>
 
-              <!-- Canlı SVG Klavye + Mouse Donanım Önizleme -->
+              <!-- Canlı Dinamik Kasa + Ekipman Donanım Önizleme (Algılanmayanlar Gizlenir) -->
               <div id="rgb-preview-box" class="nx-hw-visualizer">
-                <div class="nx-hw-svg-kb">
-                  <svg viewBox="0 0 280 96" width="100%" height="84" xmlns="http://www.w3.org/2000/svg">
-                    <rect x="4" y="6" width="272" height="84" rx="10" fill="#111216" stroke="var(--rgb-kb-preview, #00f5a0)" stroke-width="2"/>
-                    <g fill="#1b1c22" stroke="var(--rgb-kb-preview, #00f5a0)" stroke-width="1.1" opacity="0.92">
-                      <rect x="14" y="16" width="16" height="13" rx="2.5"/><rect x="34" y="16" width="16" height="13" rx="2.5"/><rect x="54" y="16" width="16" height="13" rx="2.5"/><rect x="74" y="16" width="16" height="13" rx="2.5"/><rect x="94" y="16" width="16" height="13" rx="2.5"/><rect x="114" y="16" width="16" height="13" rx="2.5"/><rect x="134" y="16" width="16" height="13" rx="2.5"/><rect x="154" y="16" width="16" height="13" rx="2.5"/><rect x="174" y="16" width="16" height="13" rx="2.5"/><rect x="194" y="16" width="16" height="13" rx="2.5"/><rect x="214" y="16" width="16" height="13" rx="2.5"/><rect x="234" y="16" width="32" height="13" rx="2.5"/>
-                      <rect x="14" y="34" width="22" height="13" rx="2.5"/><rect x="40" y="34" width="16" height="13" rx="2.5"/><rect x="60" y="34" width="16" height="13" rx="2.5"/><rect x="80" y="34" width="16" height="13" rx="2.5"/><rect x="100" y="34" width="16" height="13" rx="2.5"/><rect x="120" y="34" width="16" height="13" rx="2.5"/><rect x="140" y="34" width="16" height="13" rx="2.5"/><rect x="160" y="34" width="16" height="13" rx="2.5"/><rect x="180" y="34" width="16" height="13" rx="2.5"/><rect x="200" y="34" width="16" height="13" rx="2.5"/><rect x="220" y="34" width="46" height="13" rx="2.5"/>
-                      <rect x="14" y="52" width="26" height="13" rx="2.5"/><rect x="44" y="52" width="16" height="13" rx="2.5"/><rect x="64" y="52" width="16" height="13" rx="2.5"/><rect x="84" y="52" width="16" height="13" rx="2.5"/><rect x="104" y="52" width="16" height="13" rx="2.5"/><rect x="124" y="52" width="16" height="13" rx="2.5"/><rect x="144" y="52" width="16" height="13" rx="2.5"/><rect x="164" y="52" width="16" height="13" rx="2.5"/><rect x="184" y="52" width="16" height="13" rx="2.5"/><rect x="204" y="52" width="62" height="13" rx="2.5"/>
-                      <rect x="14" y="70" width="24" height="12" rx="2.5"/><rect x="42" y="70" width="22" height="12" rx="2.5"/><rect x="68" y="70" width="22" height="12" rx="2.5"/><rect x="94" y="70" width="96" height="12" rx="2.5"/><rect x="194" y="70" width="22" height="12" rx="2.5"/><rect x="220" y="70" width="46" height="12" rx="2.5"/>
-                    </g>
-                  </svg>
-                  <span id="viz-kb-label" class="nx-viz-caption">Klavye Bekleniyor</span>
+                <div id="viz-case-card" class="nx-case-panel hidden">
+                  <div class="nx-case-tower" aria-hidden="true">
+                    <svg viewBox="0 0 88 104" width="66" height="78" xmlns="http://www.w3.org/2000/svg">
+                      <rect x="6" y="4" width="76" height="96" rx="10" fill="#101217" stroke="var(--rgb-case-preview, #00f5a0)" stroke-width="2"/>
+                      <rect x="14" y="13" width="60" height="78" rx="6" fill="#090a0e" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+                      <circle cx="28" cy="30" r="10" fill="none" stroke="var(--rgb-case-preview, #00f5a0)" stroke-width="2"/>
+                      <circle cx="28" cy="54" r="10" fill="none" stroke="var(--rgb-case-preview, #00f5a0)" stroke-width="2"/>
+                      <circle cx="28" cy="78" r="10" fill="none" stroke="var(--rgb-case-preview, #00f5a0)" stroke-width="2"/>
+                      <rect x="46" y="20" width="4" height="24" rx="2" fill="var(--rgb-case-preview, #00f5a0)"/>
+                      <rect x="53" y="20" width="4" height="24" rx="2" fill="var(--rgb-case-preview, #00f5a0)"/>
+                      <rect x="44" y="56" width="24" height="8" rx="3" fill="#181b22" stroke="var(--rgb-case-preview, #00f5a0)" stroke-width="1.6"/>
+                    </svg>
+                  </div>
+                  <div class="nx-case-slots">
+                    <div id="viz-slot-fans" class="nx-case-part hidden">
+                      <span class="nx-part-dot"></span>
+                      <span class="nx-part-kind">Kasa &amp; Anakart</span>
+                      <strong id="viz-fans-label" class="nx-part-name"></strong>
+                    </div>
+                    <div id="viz-slot-ram" class="nx-case-part hidden">
+                      <span class="nx-part-dot"></span>
+                      <span class="nx-part-kind">RAM</span>
+                      <strong id="viz-ram-label" class="nx-part-name"></strong>
+                    </div>
+                    <div id="viz-slot-gpu" class="nx-case-part hidden">
+                      <span class="nx-part-dot"></span>
+                      <span class="nx-part-kind">Ekran Kartı</span>
+                      <strong id="viz-gpu-label" class="nx-part-name"></strong>
+                    </div>
+                    <div id="viz-slot-cooler" class="nx-case-part hidden">
+                      <span class="nx-part-dot"></span>
+                      <span class="nx-part-kind">Soğutucu</span>
+                      <strong id="viz-cooler-label" class="nx-part-name"></strong>
+                    </div>
+                    <div id="viz-slot-strip" class="nx-case-part hidden">
+                      <span class="nx-part-dot"></span>
+                      <span class="nx-part-kind">LED Şerit</span>
+                      <strong id="viz-strip-label" class="nx-part-name"></strong>
+                    </div>
+                  </div>
                 </div>
 
-                <div class="nx-hw-svg-ms">
-                  <svg viewBox="0 0 84 110" width="68" height="86" xmlns="http://www.w3.org/2000/svg">
-                    <rect x="14" y="6" width="56" height="96" rx="28" fill="#111216" stroke="var(--rgb-ms-preview, #00f5a0)" stroke-width="2.2"/>
-                    <line x1="42" y1="8" x2="42" y2="44" stroke="rgba(255,255,255,0.16)" stroke-width="1.4"/>
-                    <line x1="15" y1="44" x2="69" y2="44" stroke="rgba(255,255,255,0.12)" stroke-width="1.2"/>
-                    <rect x="38" y="18" width="8" height="18" rx="4" fill="var(--rgb-ms-preview, #00f5a0)"/>
-                    <circle cx="42" cy="74" r="7" fill="none" stroke="var(--rgb-ms-preview, #00f5a0)" stroke-width="2"/>
-                  </svg>
-                  <span id="viz-ms-label" class="nx-viz-caption">Mouse Bekleniyor</span>
+                <div id="viz-periph-row" class="nx-periph-viz-row">
+                  <div id="viz-slot-keyboard" class="nx-hw-svg-kb">
+                    <svg viewBox="0 0 280 96" width="100%" height="78" xmlns="http://www.w3.org/2000/svg">
+                      <rect x="4" y="6" width="272" height="84" rx="10" fill="#111216" stroke="var(--rgb-kb-preview, #00f5a0)" stroke-width="2"/>
+                      <g fill="#1b1c22" stroke="var(--rgb-kb-preview, #00f5a0)" stroke-width="1.1" opacity="0.92">
+                        <rect x="14" y="16" width="16" height="13" rx="2.5"/><rect x="34" y="16" width="16" height="13" rx="2.5"/><rect x="54" y="16" width="16" height="13" rx="2.5"/><rect x="74" y="16" width="16" height="13" rx="2.5"/><rect x="94" y="16" width="16" height="13" rx="2.5"/><rect x="114" y="16" width="16" height="13" rx="2.5"/><rect x="134" y="16" width="16" height="13" rx="2.5"/><rect x="154" y="16" width="16" height="13" rx="2.5"/><rect x="174" y="16" width="16" height="13" rx="2.5"/><rect x="194" y="16" width="16" height="13" rx="2.5"/><rect x="214" y="16" width="16" height="13" rx="2.5"/><rect x="234" y="16" width="32" height="13" rx="2.5"/>
+                        <rect x="14" y="34" width="22" height="13" rx="2.5"/><rect x="40" y="34" width="16" height="13" rx="2.5"/><rect x="60" y="34" width="16" height="13" rx="2.5"/><rect x="80" y="34" width="16" height="13" rx="2.5"/><rect x="100" y="34" width="16" height="13" rx="2.5"/><rect x="120" y="34" width="16" height="13" rx="2.5"/><rect x="140" y="34" width="16" height="13" rx="2.5"/><rect x="160" y="34" width="16" height="13" rx="2.5"/><rect x="180" y="34" width="16" height="13" rx="2.5"/><rect x="200" y="34" width="16" height="13" rx="2.5"/><rect x="220" y="34" width="46" height="13" rx="2.5"/>
+                        <rect x="14" y="52" width="26" height="13" rx="2.5"/><rect x="44" y="52" width="16" height="13" rx="2.5"/><rect x="64" y="52" width="16" height="13" rx="2.5"/><rect x="84" y="52" width="16" height="13" rx="2.5"/><rect x="104" y="52" width="16" height="13" rx="2.5"/><rect x="124" y="52" width="16" height="13" rx="2.5"/><rect x="144" y="52" width="16" height="13" rx="2.5"/><rect x="164" y="52" width="16" height="13" rx="2.5"/><rect x="184" y="52" width="16" height="13" rx="2.5"/><rect x="204" y="52" width="62" height="13" rx="2.5"/>
+                        <rect x="14" y="70" width="24" height="12" rx="2.5"/><rect x="42" y="70" width="22" height="12" rx="2.5"/><rect x="68" y="70" width="22" height="12" rx="2.5"/><rect x="94" y="70" width="96" height="12" rx="2.5"/><rect x="194" y="70" width="22" height="12" rx="2.5"/><rect x="220" y="70" width="46" height="12" rx="2.5"/>
+                      </g>
+                    </svg>
+                    <span id="viz-kb-label" class="nx-viz-caption">Klavye Bekleniyor</span>
+                  </div>
+
+                  <div id="viz-slot-mouse" class="nx-hw-svg-ms">
+                    <svg viewBox="0 0 84 110" width="64" height="78" xmlns="http://www.w3.org/2000/svg">
+                      <rect x="14" y="6" width="56" height="96" rx="28" fill="#111216" stroke="var(--rgb-ms-preview, #00f5a0)" stroke-width="2.2"/>
+                      <line x1="42" y1="8" x2="42" y2="44" stroke="rgba(255,255,255,0.16)" stroke-width="1.4"/>
+                      <line x1="15" y1="44" x2="69" y2="44" stroke="rgba(255,255,255,0.12)" stroke-width="1.2"/>
+                      <rect x="38" y="18" width="8" height="18" rx="4" fill="var(--rgb-ms-preview, #00f5a0)"/>
+                      <circle cx="42" cy="74" r="7" fill="none" stroke="var(--rgb-ms-preview, #00f5a0)" stroke-width="2"/>
+                    </svg>
+                    <span id="viz-ms-label" class="nx-viz-caption">Mouse Bekleniyor</span>
+                  </div>
+
+                  <div id="viz-slot-headset" class="nx-case-part nx-periph-chip hidden">
+                    <span class="nx-part-dot"></span>
+                    <span class="nx-part-kind">Kulaklık</span>
+                    <strong id="viz-headset-label" class="nx-part-name"></strong>
+                  </div>
+
+                  <div id="viz-slot-mousepad" class="nx-case-part nx-periph-chip hidden">
+                    <span class="nx-part-dot"></span>
+                    <span class="nx-part-kind">Mousepad</span>
+                    <strong id="viz-mousepad-label" class="nx-part-name"></strong>
+                  </div>
                 </div>
+
+                <div id="viz-empty-hint" class="muted small hidden">Henüz RGB donanım algılanmadı.</div>
               </div>
 
-              <!-- Hedef Seçimi: Tümü / Klavye / Mouse -->
+              <!-- Hedef Seçimi: Tümü / Klavye / Mouse / Kasa -->
               <div class="nx-field-block">
                 <div class="nx-label-row">
                   <span>Hedef Cihazlar</span>
                   <small class="muted">Farklı sürücüleri tek renkte birleştir</small>
                 </div>
-                <div class="segmented segmented-3">
-                  <button class="seg-btn active" data-rgb-target="all" type="button">Tümü (Eşitle)</button>
-                  <button class="seg-btn" data-rgb-target="keyboard" type="button">Sadece Klavye</button>
-                  <button class="seg-btn" data-rgb-target="mouse" type="button">Sadece Mouse</button>
+                <div id="rgb-target-group" class="segmented nx-target-seg">
+                  <button class="seg-btn active" data-rgb-target="all" type="button">Tümü</button>
+                  <button class="seg-btn" data-rgb-target="keyboard" type="button">Klavye</button>
+                  <button class="seg-btn" data-rgb-target="mouse" type="button">Mouse</button>
+                  <button class="seg-btn hidden" data-rgb-target="case" type="button">Kasa</button>
                 </div>
               </div>
 
@@ -543,11 +602,12 @@
               <div class="card">
                 <div class="card-header">
                   <div>
-                    <span class="nx-section-kicker">AUTO-DETECT USB / HID</span>
-                    <span class="card-title">Algılanan Klavye &amp; Mouse</span>
+                    <span class="nx-section-kicker">AUTO-DETECT USB / HID &amp; PC CASE</span>
+                    <span class="card-title">Algılanan Kasa &amp; Ekipmanlar</span>
                   </div>
                   <button id="periph-rescan-btn" class="btn btn-sm" type="button">↻ Yeniden Tara</button>
                 </div>
+                <div id="periph-conflicts-box" class="nx-conflicts-box hidden"></div>
                 <div id="periph-devices-list" class="nx-dev-list">
                   <div class="muted small">Donanımlar taranıyor...</div>
                 </div>
@@ -1289,7 +1349,7 @@
   <button id="deck-exit-fs-btn" class="deck-exit-fs-btn hidden" type="button">✕ Desk Modundan Çık</button>
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=sqnova22"></script>
+  <script src="/static/app.js?v=sqnova24"></script>
   <script src="/static/deck.js?v=sqnova22"></script>
 </body>
 </html>

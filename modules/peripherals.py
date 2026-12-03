@@ -30,6 +30,7 @@ VENDOR_DB: dict[str, dict[str, Any]] = {
     "03F0": {"brand": "HyperX / HP", "ecosystem": "openrgb"},
     "0B05": {"brand": "ASUS ROG", "ecosystem": "openrgb"},
     "1462": {"brand": "MSI Gaming", "ecosystem": "openrgb"},
+    "0DB0": {"brand": "MSI", "ecosystem": "direct_hid"},
     "258A": {"brand": "SinoWealth RGB (RK / GamePower / Ajazz / Glorious)", "ecosystem": "openrgb"},
     "320F": {"brand": "Glorious / Evision RGB", "ecosystem": "openrgb"},
     "3434": {"brand": "Keychron", "ecosystem": "openrgb"},
@@ -55,9 +56,18 @@ MODEL_PID_DB: dict[tuple[str, str], tuple[str, str]] = {
     ("1532", "00A5"): ("Razer Viper V2 Pro", "mouse"),
     ("1532", "0083"): ("Razer Basilisk V2", "mouse"),
     ("1532", "0099"): ("Razer Basilisk V3", "mouse"),
+    ("1532", "00A3"): ("Razer Cobra", "mouse"),
+    ("1532", "00AA"): ("Razer Basilisk V3 Pro", "mouse"),
+    ("1532", "00AB"): ("Razer Basilisk V3 Pro (Kablosuz)", "mouse"),
+    ("1532", "00AF"): ("Razer Cobra Pro (Kablolu)", "mouse"),
+    ("1532", "00B0"): ("Razer Cobra Pro (Kablosuz)", "mouse"),
+    ("1532", "00B6"): ("Razer DeathAdder V3 Pro", "mouse"),
+    ("1532", "00B7"): ("Razer DeathAdder V3 Pro (Kablosuz)", "mouse"),
     ("1532", "0226"): ("Razer Huntsman Elite", "keyboard"),
     ("1532", "024E"): ("Razer BlackWidow V3", "keyboard"),
     ("1532", "0258"): ("Razer Ornata V2", "keyboard"),
+    ("0C45", "8003"): ("GamePower Sense TKL", "keyboard"),
+    ("0DB0", "0076"): ("MSI Mystic Light (Anakart & Kasa Fanları)", "motherboard"),
     ("258A", "002A"): ("RGB Mekanik Klavye (258A:002A)", "keyboard"),
     ("258A", "0049"): ("RGB Mekanik Klavye (SinoWealth)", "keyboard"),
     ("258A", "1006"): ("RGB Gaming Mouse (SinoWealth)", "mouse"),
@@ -83,6 +93,8 @@ KNOWN_DRIVER_KEYWORDS = (
     ("attack shark", "Attack Shark Driver", "attackshark"),
     ("rampage", "Rampage Gaming Driver", "rampage"),
     ("gamepower", "GamePower Driver", "gamepower"),
+    ("msi center", "MSI Center (Mystic Light)", "msi"),
+    ("mystic light", "MSI Mystic Light", "msi"),
 )
 
 
@@ -115,8 +127,10 @@ _ORGB_MAGIC = b"ORGB"
 _ORGB_SET_CLIENT_NAME = 50
 _ORGB_REQ_CONTROLLER_COUNT = 0
 _ORGB_REQ_CONTROLLER_DATA = 1
+_ORGB_RESIZE_ZONE = 1000
 _ORGB_UPDATE_LEDS = 1050
 _ORGB_SET_CUSTOM_MODE = 1100
+_ORGB_UPDATE_MODE = 1101
 
 
 class OpenRGBMiniClient:
@@ -159,15 +173,24 @@ class OpenRGBMiniClient:
         return dev_idx, pkt_id, data
 
     @staticmethod
-    def _parse_controller_summary(data: bytes) -> dict[str, Any]:
-        """Extract device type, name and LED count from OpenRGB ControllerData (protocol v0).
+    def _parse_controller_details(data: bytes) -> dict[str, Any]:
+        """Extract device type, name, LED count, VID:PID, modes, and zones from OpenRGB ControllerData (protocol v0).
 
         This client never negotiates a protocol version, so the server always
         answers in the v0 layout. The LED count matters: OpenRGB silently drops
         an UPDATE_LEDS packet whose colour count exceeds the controller's LEDs.
         """
         if len(data) < 12:
-            return {"type": -1, "name": "OpenRGB Device", "leds": 0}
+            return {
+                "type": -1,
+                "name": "OpenRGB Device",
+                "leds": 0,
+                "vid_pid": "",
+                "active_mode": -1,
+                "is_direct_active": False,
+                "modes": [],
+                "zones": [],
+            }
         pos = 4  # data_size uint32
         dev_type = struct.unpack_from("<i", data, pos)[0]
         pos += 4
@@ -188,24 +211,54 @@ class OpenRGBMiniClient:
         name = _str()
         leds = 0
         location = ""
+        active_mode = -1
+        is_direct_active = False
+        modes: list[dict[str, Any]] = []
+        zones: list[dict[str, Any]] = []
         try:
             _str()  # description
             _str()  # version
             _str()  # serial
             location = _str()  # e.g. "HID: \?\hid#vid_1532&pid_006c&mi_00#..."
             num_modes = _u16()
-            pos += 4  # active_mode
-            for _ in range(num_modes):
-                _str()  # mode name
-                pos += 4 * 9  # value, flags, speed min/max, colors min/max, speed, direction, color_mode
+            active_mode = struct.unpack_from("<i", data, pos)[0]
+            pos += 4
+            for mi in range(num_modes):
+                mode_start = pos
+                mname = _str()  # mode name
+                # value, flags, speed min/max, colors min/max, speed, direction, color_mode
+                vals = struct.unpack_from("<9I", data, pos)
+                pos += 4 * 9
                 n_colors = _u16()  # (read first: `pos += _u16()` would use the stale pos)
                 pos += 4 * n_colors
+                modes.append(
+                    {
+                        "idx": mi,
+                        "name": mname.strip().lower(),
+                        "color_mode": int(vals[8]),
+                        "raw": data[mode_start:pos],
+                    }
+                )
+            if 0 <= active_mode < len(modes):
+                am = modes[active_mode]
+                is_direct_active = (am["color_mode"] == 1) or (am["name"] in ("direct", "custom"))
             num_zones = _u16()
-            for _ in range(num_zones):
-                _str()  # zone name
-                pos += 4 * 4  # type, leds_min, leds_max, leds_count
+            for zi in range(num_zones):
+                zname = _str()  # zone name
+                ztype, zmin, zmax, zcount = struct.unpack_from("<4I", data, pos)
+                pos += 4 * 4
                 matrix_len = _u16()  # byte length incl. height/width
                 pos += matrix_len
+                zones.append(
+                    {
+                        "idx": zi,
+                        "name": zname,
+                        "type": int(ztype),
+                        "min": int(zmin),
+                        "max": int(zmax),
+                        "count": int(zcount),
+                    }
+                )
             leds = _u16()
             if pos > len(data):
                 raise ValueError("truncated")
@@ -219,7 +272,27 @@ class OpenRGBMiniClient:
                     break
         m = _VID_PID_RE.search(location.upper())
         vid_pid = f"{m.group(1)}:{m.group(2)}" if m else ""
-        return {"type": dev_type, "name": name or "RGB Device", "leds": leds, "vid_pid": vid_pid}
+        return {
+            "type": dev_type,
+            "name": name or "RGB Device",
+            "leds": leds,
+            "vid_pid": vid_pid,
+            "active_mode": active_mode,
+            "is_direct_active": is_direct_active,
+            "modes": modes,
+            "zones": zones,
+        }
+
+    @classmethod
+    def _parse_controller_summary(cls, data: bytes) -> dict[str, Any]:
+        """Extract device type, name, LED count and VID:PID from OpenRGB ControllerData."""
+        details = cls._parse_controller_details(data)
+        return {
+            "type": details["type"],
+            "name": details["name"],
+            "leds": details["leds"],
+            "vid_pid": details["vid_pid"],
+        }
 
     def list_controllers(self) -> list[dict[str, Any]]:
         """Return a summary of every controller OpenRGB currently detects (empty if not running)."""
@@ -239,8 +312,19 @@ class OpenRGBMiniClient:
         except Exception:
             return []
 
-    def apply_color(self, r: int, g: int, b: int, target: str = "all") -> dict[str, Any]:
+    def apply_color(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        target: str = "all",
+        skip_vid_pids: set[str] | None = None,
+        skip_vids: set[str] | None = None,
+        prefer_persistent_mode: bool = False,
+    ) -> dict[str, Any]:
         """Apply RGB color to connected OpenRGB controllers matching target ('all', 'keyboard', 'mouse')."""
+        skip_vp = {v.upper() for v in (skip_vid_pids or ())}
+        skip_v = {v.upper() for v in (skip_vids or ())}
         try:
             with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
                 sock.settimeout(self.timeout)
@@ -253,17 +337,55 @@ class OpenRGBMiniClient:
                 for idx in range(min(count, 16)):
                     self._send_pkt(sock, idx, _ORGB_REQ_CONTROLLER_DATA)
                     _, _, cdata = self._recv_pkt(sock)
-                    info = self._parse_controller_summary(cdata)
+                    info = self._parse_controller_details(cdata)
+                    vid_pid = str(info.get("vid_pid") or "").upper()
+                    if vid_pid:
+                        if vid_pid in skip_vp:
+                            continue
+                        if vid_pid.split(":")[0] in skip_v:
+                            continue
                     dtype = info["type"]  # 5 = Keyboard, 6 = Mouse, 7 = Mousemat, 8 = Headset
-                    if target == "keyboard" and dtype not in (5,):
+                    if target == "keyboard" and dtype not in (5, 18):
                         continue
                     if target == "mouse" and dtype not in (6, 7):
+                        continue
+                    if target == "case" and dtype not in (0, 1, 2, 3, 4, 15):
                         continue
 
                     led_count = int(info.get("leds") or 0)
                     if led_count <= 0:
+                        resizable = [
+                            z
+                            for z in (info.get("zones") or [])
+                            if int(z.get("count") or 0) == 0 and int(z.get("max") or 0) > 0
+                        ]
+                        if resizable:
+                            for z in resizable:
+                                new_sz = min(60, int(z["max"]))
+                                self._send_pkt(sock, idx, _ORGB_RESIZE_ZONE, struct.pack("<ii", int(z["idx"]), new_sz))
+                            self._send_pkt(sock, idx, _ORGB_REQ_CONTROLLER_DATA)
+                            _, _, cdata = self._recv_pkt(sock)
+                            info = self._parse_controller_details(cdata)
+                            led_count = int(info.get("leds") or 0)
+                    if led_count <= 0:
                         continue
-                    self._send_pkt(sock, idx, _ORGB_SET_CUSTOM_MODE)
+
+                    custom_mode = next(
+                        (
+                            m
+                            for m in (info.get("modes") or [])
+                            if m.get("name") == "custom" and int(m.get("color_mode") or 0) == 1
+                        ),
+                        None,
+                    )
+                    if prefer_persistent_mode and custom_mode is not None:
+                        if info.get("active_mode") != custom_mode["idx"]:
+                            mode_raw = custom_mode["raw"]
+                            payload = struct.pack("<Ii", len(mode_raw) + 8, int(custom_mode["idx"])) + mode_raw
+                            self._send_pkt(sock, idx, _ORGB_UPDATE_MODE, payload)
+                    elif not info.get("is_direct_active"):
+                        self._send_pkt(sock, idx, _ORGB_SET_CUSTOM_MODE)
+
                     color_int = (int(r) & 0xFF) | ((int(g) & 0xFF) << 8) | ((int(b) & 0xFF) << 16)
                     buf = struct.pack("<IH", 4 + 2 + led_count * 4, led_count) + struct.pack(f"<{led_count}I", *([color_int] * led_count))
                     self._send_pkt(sock, idx, _ORGB_UPDATE_LEDS, buf)
@@ -712,9 +834,352 @@ class LogitechLedClient:
             self._ready = False
 
 
+_MSI_LIGHTKEEPER_GUID = "95324862-6f3f-47ab-a988-a97cae784164"
+_MSI_LEDKEEPER_CANDIDATES = (
+    Path(r"C:\Program Files (x86)\MSI\MSI Center\Mystic Light\LEDKeeper2.exe"),
+    Path(r"C:\Program Files\MSI\MSI Center\Mystic Light\LEDKeeper2.exe"),
+)
+
+
+class MsiLightKeeperClient:
+    """Drives MSI Mystic Light (RTX GPU + motherboard) via LightKeeperService (localhost:1462 + UDP 14621)."""
+
+    def __init__(self, host: str = "localhost", http_port: int = 1462, udp_port: int = 14621) -> None:
+        self.host = host
+        self.http_port = http_port
+        self.udp_port = udp_port
+        self._lock = threading.Lock()
+        self._registered = False
+        self._retry_after = 0.0
+        self._last_sent_rgb: tuple[int, int, int] | None = None
+        self._ledkeeper_ts = 0.0
+        self._ledkeeper_up = False
+
+    def set_ledkeeper_running(self, running: bool) -> None:
+        self._ledkeeper_up = bool(running)
+        self._ledkeeper_ts = time.monotonic()
+
+    def is_available(self) -> bool:
+        try:
+            with socket.create_connection((self.host, self.http_port), timeout=0.15):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def find_ledkeeper_exe() -> Path | None:
+        for cand in _MSI_LEDKEEPER_CANDIDATES:
+            if cand.is_file():
+                return cand
+        return None
+
+    @staticmethod
+    def is_ledkeeper_running() -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq LEDKeeper2.exe", "/NH"],
+                capture_output=True,
+                timeout=2.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return b"ledkeeper2.exe" in (proc.stdout or b"").lower()
+        except Exception:
+            return False
+
+    def _ensure_registered(self) -> bool:
+        now = time.monotonic()
+        if self._registered:
+            return True
+        if now < self._retry_after:
+            return False
+        if not self.is_available():
+            self._retry_after = now + 5.0
+            return False
+        try:
+            payload = json.dumps({"guid": _MSI_LIGHTKEEPER_GUID}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://{self.host}:{self.http_port}/sdk/user",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.8) as resp:
+                if 200 <= resp.status < 300:
+                    self._registered = True
+                    return True
+        except Exception:
+            pass
+        self._retry_after = now + 5.0
+        return False
+
+    def apply_color(self, r: int, g: int, b: int, target: str = "all", off: bool = False) -> dict[str, Any]:
+        if target not in ("all", "case"):
+            return {"ok": False, "skipped": True}
+        with self._lock:
+            now = time.monotonic()
+            if now - self._ledkeeper_ts > 4.0:
+                self._ledkeeper_up = self.is_ledkeeper_running()
+                self._ledkeeper_ts = now
+            if not self._ledkeeper_up:
+                return {"ok": False, "skipped": True}
+            if not self._ensure_registered():
+                return {"ok": False, "skipped": True}
+            rgb = (0, 0, 0) if off else (int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF)
+            pkt = bytes([0x14, 0x62, 0x02, 0x4C, 0x4C, rgb[0], rgb[1], rgb[2], 0x00])
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.sendto(pkt, ("127.0.0.1", self.udp_port))
+                self._last_sent_rgb = rgb
+                return {"ok": True}
+            except OSError:
+                self._registered = False
+                return {"ok": False, "error": "MSI LightKeeper UDP paketini kabul etmedi."}
+
+    def close(self) -> None:
+        self._registered = False
+        self._last_sent_rgb = None
+
+
+class MsiNvGpuI2cClient:
+    """Direct driverless I2C RGB controller for MSI NVIDIA GPUs (NV5000 / ITE IT8232) via nvapi64.dll."""
+
+    _ID_INITIALIZE = 0x0150E828
+    _ID_ENUM_PHYSICAL_GPUS = 0xE5AC921F
+    _ID_GPU_GET_FULL_NAME = 0xCEEE8E9F
+    _ID_GPU_GET_PCI_IDENTIFIERS = 0x2DDFB66E
+    _ID_I2C_READ_EX = 0x4D7B0709
+    _ID_I2C_WRITE_EX = 0x283AC65A
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._probe_ts = 0.0
+        self._cached_gpu: dict[str, Any] | None = None
+        self._api: dict[str, Any] | None = None
+
+    def _load_api(self) -> dict[str, Any] | None:
+        if self._api is not None:
+            return self._api
+        if os.name != "nt":
+            return None
+        try:
+            nv = ctypes.WinDLL(r"C:\Windows\System32\nvapi64.dll")
+            qi = nv.nvapi_QueryInterface
+            qi.argtypes = [ctypes.c_uint32]
+            qi.restype = ctypes.c_void_p
+
+            def _bind(fid: int, restype: Any, argtypes: list[Any]) -> Any:
+                addr = qi(fid)
+                if not addr:
+                    return None
+                return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
+
+            class _NV_I2C_INFO_V3(ctypes.Structure):
+                _fields_ = [
+                    ("version", ctypes.c_uint32),
+                    ("displayMask", ctypes.c_uint32),
+                    ("bIsDDCPort", ctypes.c_uint8),
+                    ("i2cDevAddress", ctypes.c_uint8),
+                    ("pbI2cRegAddress", ctypes.POINTER(ctypes.c_uint8)),
+                    ("regAddrSize", ctypes.c_uint32),
+                    ("pbData", ctypes.POINTER(ctypes.c_uint8)),
+                    ("cbSize", ctypes.c_uint32),
+                    ("i2cSpeed", ctypes.c_uint32),
+                    ("i2cSpeedKhz", ctypes.c_uint32),
+                    ("portId", ctypes.c_uint8),
+                    ("bIsPortIdSet", ctypes.c_uint32),
+                ]
+
+            nv_init = _bind(self._ID_INITIALIZE, ctypes.c_int, [])
+            nv_enum = _bind(self._ID_ENUM_PHYSICAL_GPUS, ctypes.c_int, [ctypes.c_void_p * 64, ctypes.POINTER(ctypes.c_uint32)])
+            nv_name = _bind(self._ID_GPU_GET_FULL_NAME, ctypes.c_int, [ctypes.c_void_p, ctypes.c_char * 64])
+            nv_pci = _bind(
+                self._ID_GPU_GET_PCI_IDENTIFIERS,
+                ctypes.c_int,
+                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)],
+            )
+            nv_i2cr = _bind(self._ID_I2C_READ_EX, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+            nv_i2cw = _bind(self._ID_I2C_WRITE_EX, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+            if not all((nv_init, nv_enum, nv_name, nv_pci, nv_i2cr, nv_i2cw)) or nv_init() != 0:
+                return None
+
+            self._api = {
+                "info_cls": _NV_I2C_INFO_V3,
+                "ver_v3": ctypes.sizeof(_NV_I2C_INFO_V3) | (3 << 16),
+                "enum": nv_enum,
+                "name": nv_name,
+                "pci": nv_pci,
+                "i2cr": nv_i2cr,
+                "i2cw": nv_i2cw,
+            }
+            return self._api
+        except Exception:
+            return None
+
+    def _i2c_op(self, fn_key: str, handle: Any, reg: int, buf: Any, size: int) -> bool:
+        api = self._load_api()
+        if not api or not handle:
+            return False
+        info_cls = api["info_cls"]
+        reg_b = (ctypes.c_uint8 * 1)(reg & 0xFF)
+        info = info_cls(
+            version=api["ver_v3"],
+            displayMask=0,
+            bIsDDCPort=0,
+            i2cDevAddress=0xD0,
+            pbI2cRegAddress=reg_b,
+            regAddrSize=1,
+            pbData=buf,
+            cbSize=size,
+            i2cSpeed=0xFFFF,
+            i2cSpeedKhz=0,
+            portId=1,
+            bIsPortIdSet=1,
+        )
+        unk = ctypes.c_uint32(0)
+        return api[fn_key](handle, ctypes.byref(info), ctypes.byref(unk)) == 0
+
+    def _i2c_read(self, handle: Any, reg: int, length: int = 1) -> bytes | None:
+        data_b = (ctypes.c_uint8 * length)()
+        if not self._i2c_op("i2cr", handle, reg, data_b, length):
+            return None
+        return bytes(data_b)
+
+    def _i2c_write(self, handle: Any, reg: int, payload: bytes) -> bool:
+        data_b = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
+        return self._i2c_op("i2cw", handle, reg, data_b, len(payload))
+
+    def detect_gpu(self, force: bool = False) -> dict[str, Any] | None:
+        if os.name != "nt":
+            return None
+        now = time.monotonic()
+        with self._lock:
+            if not force and (now - self._probe_ts) < 20.0:
+                return self._cached_gpu
+            self._probe_ts = now
+            api = self._load_api()
+            if not api:
+                self._cached_gpu = None
+                return None
+            gpus = (ctypes.c_void_p * 64)()
+            cnt = ctypes.c_uint32(0)
+            if api["enum"](gpus, ctypes.byref(cnt)) != 0 or cnt.value <= 0:
+                self._cached_gpu = None
+                return None
+            for i in range(cnt.value):
+                h = gpus[i]
+                dev_id = ctypes.c_uint32()
+                sub_id = ctypes.c_uint32()
+                rev_id = ctypes.c_uint32()
+                ext_id = ctypes.c_uint32()
+                if api["pci"](h, ctypes.byref(dev_id), ctypes.byref(sub_id), ctypes.byref(rev_id), ctypes.byref(ext_id)) != 0:
+                    continue
+                if (int(sub_id.value) & 0xFFFF) != 0x1462:
+                    continue
+                if self._i2c_read(h, 0x00, 1) is None:
+                    continue
+                nm = (ctypes.c_char * 64)()
+                api["name"](h, nm)
+                self._cached_gpu = {
+                    "name": nm.value.decode("utf-8", errors="replace").strip() or "MSI GeForce GPU",
+                    "vid": f"{int(dev_id.value) & 0xFFFF:04X}",
+                    "pid": f"{(int(dev_id.value) >> 16) & 0xFFFF:04X}",
+                    "handle": h,
+                }
+                return self._cached_gpu
+            self._cached_gpu = None
+            return None
+
+    def apply_color(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        target: str = "all",
+        off: bool = False,
+        mode: str = "static",
+    ) -> dict[str, Any]:
+        if target not in ("all", "case") or os.name != "nt":
+            return {"ok": False, "skipped": True}
+        gpu = self.detect_gpu()
+        if not gpu:
+            return {"ok": False, "skipped": True}
+        h = gpu["handle"]
+        with self._lock:
+            if not self._i2c_write(h, 0x06, b"\x01"):
+                return {"ok": False, "error": "MSI GPU RGB I2C yazma başarısız."}
+            time.sleep(0.005)
+            is_off = off or brightness <= 0 or (mode != "spectrum" and r == 0 and g == 0 and b == 0)
+            if is_off:
+                ok = self._i2c_write(h, 0x22, b"\x01")
+            else:
+                ok1 = self._i2c_write(h, 0x27, bytes([int(b) & 0xFF, int(g) & 0xFF, int(r) & 0xFF]))
+                time.sleep(0.005)
+                ok2 = self._i2c_write(h, 0x36, b"\x64")
+                time.sleep(0.005)
+                ok3 = self._i2c_write(h, 0x22, b"\x13")
+                ok = ok1 and ok2 and ok3
+            return {"ok": bool(ok), "devices": [gpu["name"]] if ok else []}
+
+
 # ---------------------------------------------------------------------------
-# Windows 11 Dynamic Lighting Registry Sync
+# Windows 11 Dynamic Lighting & Razer Chroma Connect Registry Helpers
 # ---------------------------------------------------------------------------
+def _is_razer_chroma_apps_enabled() -> bool:
+    """False when Razer Synapse Chroma Connect (Apps) is explicitly disabled (Enable=0) in registry."""
+    if os.name != "nt":
+        return True
+    try:
+        import winreg
+
+        for reg_path in (
+            r"SOFTWARE\WOW6432Node\Razer Chroma SDK\Apps",
+            r"SOFTWARE\Razer Chroma SDK\Apps",
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as k:
+                    val, _ = winreg.QueryValueEx(k, "Enable")
+                    return int(val) != 0
+            except OSError:
+                continue
+    except Exception:
+        return True
+    return True
+def _is_windows_lighting_blocking_razer() -> bool:
+    """True when Windows 11 Dynamic Lighting has higher priority than Razer on a VID_1532 device."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Lighting") as root:
+            master_on, _ = winreg.QueryValueEx(root, "AmbientLightingEnabled")
+            if int(master_on) != 1:
+                return False
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Lighting\Devices") as devs_key:
+            num_sub = winreg.QueryInfoKey(devs_key)[0]
+            for i in range(num_sub):
+                sub_name = winreg.EnumKey(devs_key, i)
+                if "VID_1532" not in sub_name.upper():
+                    continue
+                try:
+                    with winreg.OpenKey(devs_key, sub_name) as dev_key:
+                        dev_on, _ = winreg.QueryValueEx(dev_key, "AmbientLightingEnabled")
+                        if int(dev_on) != 1:
+                            continue
+                        with winreg.OpenKey(dev_key, "Providers") as prov_key:
+                            first_prov, _ = winreg.QueryValueEx(prov_key, "1")
+                            if str(first_prov).strip().lower() == "windowslighting":
+                                return True
+                except OSError:
+                    continue
+    except Exception:
+        return False
+    return False
+
+
 def _apply_windows_dynamic_lighting(r: int, g: int, b: int, brightness: int, off: bool = False) -> bool:
     """Store the colour in Windows Dynamic Lighting settings (Settings > Personalization > Dynamic Lighting).
 
@@ -729,11 +1194,30 @@ def _apply_windows_dynamic_lighting(r: int, g: int, b: int, brightness: int, off
     try:
         import winreg
 
+        bri_val = 0 if off else max(0, min(100, int(brightness)))
+        color_val = 0xFF000000 | _rgb_to_bgr_int(r, g, b)
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Lighting") as key:
             winreg.SetValueEx(key, "UseSystemAccentColor", 0, winreg.REG_DWORD, 0)
             winreg.SetValueEx(key, "EffectType", 0, winreg.REG_DWORD, 0)  # solid colour
-            winreg.SetValueEx(key, "Brightness", 0, winreg.REG_DWORD, 0 if off else max(0, min(100, int(brightness))))
-            winreg.SetValueEx(key, "Color", 0, winreg.REG_DWORD, 0xFF000000 | _rgb_to_bgr_int(r, g, b))
+            winreg.SetValueEx(key, "Brightness", 0, winreg.REG_DWORD, bri_val)
+            winreg.SetValueEx(key, "Color", 0, winreg.REG_DWORD, color_val)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Lighting\Devices") as devs_key:
+                num_sub = winreg.QueryInfoKey(devs_key)[0]
+                for i in range(num_sub):
+                    sub_name = winreg.EnumKey(devs_key, i)
+                    try:
+                        with winreg.OpenKey(devs_key, sub_name, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as dkey:
+                            dev_on, _ = winreg.QueryValueEx(dkey, "AmbientLightingEnabled")
+                            if int(dev_on) == 1:
+                                winreg.SetValueEx(dkey, "UseSystemAccentColor", 0, winreg.REG_DWORD, 0)
+                                winreg.SetValueEx(dkey, "EffectType", 0, winreg.REG_DWORD, 0)
+                                winreg.SetValueEx(dkey, "Brightness", 0, winreg.REG_DWORD, bri_val)
+                                winreg.SetValueEx(dkey, "Color", 0, winreg.REG_DWORD, color_val)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
         return True
     except Exception:
         return False
@@ -920,6 +1404,21 @@ _ORGB_TYPE_LABELS = {
     19: "Monitör",
 }
 
+_ORGB_TYPE_CATEGORIES = {
+    0: "motherboard",
+    1: "ram",
+    2: "gpu",
+    3: "cooler",
+    4: "led_strip",
+    5: "keyboard",
+    6: "mouse",
+    7: "mousepad",
+    8: "headset",
+    15: "case",
+}
+
+_PCI_SUBSYS_RE = re.compile(r"VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})&SUBSYS_([0-9A-Fa-f]{8})")
+
 
 def _has_msi_gpu() -> bool:
     """True when a PCI device (MSI graphics card or MSI motherboard chipset) reports subsystem vendor 1462."""
@@ -966,24 +1465,332 @@ def _rgb_to_sinowealth_slot(r: int, g: int, b: int) -> int:
 
 
 class DirectUsbHidRgbClient:
-    """Controls Razer (VID_1532) and SinoWealth (VID_258A) RGB devices directly via Win32 hid.dll without drivers."""
+    """Controls Razer (VID_1532), GamePower Sense TKL (05AC:024F / 0C45:8003), and SinoWealth (VID_258A) RGB devices via Win32 hid.dll."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._gp_last_send_ts = 0.0
+        self._gp_last_spectrum: tuple[int, int] | None = None
+        self._msi_gen2_templates: dict[int, bytes] = {}
 
     def supported_vid_pids(self) -> dict[str, str]:
-        """Return { 'VID:PID': 'razer_hid' | 'sinowealth_hid' } for currently attached controllable HID interfaces."""
+        """Return { 'VID:PID': driver_kind } for currently attached controllable HID interfaces."""
         if os.name != "nt":
             return {}
         found: dict[str, str] = {}
         for item in self._enum_hid_interfaces():
             vid, pid, fl = item["vid"], item["pid"], item["feat_len"]
+            up, out_len = item.get("usage_page", 0), item.get("out_len", 0)
             key = f"{vid}:{pid}"
             if vid == "1532" and fl == 91:
                 found[key] = "razer_hid"
             elif vid == "258A" and fl == 42:
                 found[key] = "sinowealth_hid"
+            elif vid == "05AC" and pid == "024F" and up == 0xFF60 and out_len == 33:
+                found[key] = "gamepower_24g_hid"
+            elif vid == "0C45" and pid == "8003" and fl == 65:
+                found[key] = "gamepower_usb_hid"
+            elif vid == "0DB0" and pid == "0076" and fl >= 290:
+                found[key] = "msi_800_hid"
         return found
+
+    @staticmethod
+    def _msi_800_mode_params(
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        off: bool = False,
+        mode: str = "static",
+    ) -> tuple[int, tuple[int, int, int], int]:
+        """Compute (lighting_mode, rgb, option2_byte) shared by MSI 800-series Gen1 & Gen2 HID reports."""
+        is_off = off or brightness <= 0 or (mode != "spectrum" and r == 0 and g == 0 and b == 0)
+        if is_off:
+            lighting_mode = 0  # Off
+            color_sel = 1
+            bri_level = 0
+            rgb = (0, 0, 0)
+        elif mode == "spectrum":
+            lighting_mode = 1  # Wave
+            color_sel = 0      # Rainbow
+            bri_level = max(1, min(5, int(round(brightness / 20.0))))
+            rgb = (0, 0, 0)
+        else:
+            lighting_mode = 2  # Steady
+            color_sel = 1      # User
+            # RGB values are already scaled by brightness in parse_hex_color; keep HW brightness full (5) for static/fx.
+            bri_level = 5
+            rgb = (int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF)
+
+        speed = 1  # Medium
+        opt2 = (1 << 7) | ((color_sel & 0x03) << 5) | ((bri_level & 0x07) << 2) | (speed & 0x03)
+        return lighting_mode, rgb, opt2
+
+    @classmethod
+    def _build_msi_800_packet(
+        cls,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        off: bool = False,
+        mode: str = "static",
+        store: bool = False,
+    ) -> bytes:
+        """Build the 290-byte 0x50 Feature Report for MSI 800-series Mystic Light boards (VID_0DB0&PID_0076)."""
+        lighting_mode, rgb, opt2 = cls._msi_800_mode_params(
+            r, g, b, brightness=brightness, off=off, mode=mode
+        )
+        color_quad = bytes([rgb[0], rgb[1], rgb[2]] * 4)
+        buf = bytearray(290)
+        buf[0] = 0x50
+        for area_idx in range(18):
+            off_pos = 1 + area_idx * 16
+            buf[off_pos] = lighting_mode
+            buf[off_pos + 1 : off_pos + 13] = color_quad
+            buf[off_pos + 13] = 0  # ColorCount_1
+            buf[off_pos + 14] = opt2
+            buf[off_pos + 15] = 100  # Cycle_Num
+        buf[289] = 1 if store else 0
+        return bytes(buf)
+
+    @classmethod
+    def _build_msi_800_gen2_packet(
+        cls,
+        current_buf: bytes,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        off: bool = False,
+        mode: str = "static",
+        store: bool = False,
+    ) -> bytes | None:
+        """Build a 302-byte Gen2 ARGB Feature Report (0x90..0x93) preserving detected Fixed_ID & LED_Num."""
+        if len(current_buf) < 302:
+            return None
+        lighting_mode, rgb, opt2 = cls._msi_800_mode_params(
+            r, g, b, brightness=brightness, off=off, mode=mode
+        )
+        buf = bytearray(current_buf[:302])
+        color_quad = bytes([rgb[0], rgb[1], rgb[2]] * 4)
+        active = 0
+        for s in range(6):
+            off_pos = 1 + s * 20
+            if bytes(buf[off_pos : off_pos + 4]) == b"\xff\xff\xff\xff":
+                continue
+            active += 1
+            buf[off_pos + 4] = lighting_mode
+            buf[off_pos + 5 : off_pos + 17] = color_quad
+            buf[off_pos + 17] = 0  # ColorCount_1
+            buf[off_pos + 18] = opt2
+        if active == 0:
+            return None
+        buf[301] = 1 if store else 0
+        return bytes(buf)
+
+    def _msi_800_send(
+        self,
+        path: str,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int,
+        off: bool,
+        mode: str,
+        persist: bool,
+    ) -> bool:
+        from ctypes import wintypes as wt
+
+        pkt = self._build_msi_800_packet(
+            r, g, b, brightness=brightness, off=off, mode=mode, store=persist
+        )
+        hid = ctypes.windll.hid
+        kernel32 = ctypes.windll.kernel32
+        hid.HidD_SetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        hid.HidD_GetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        h = kernel32.CreateFileW(path, 0, 3, None, 3, 0, None)
+        if not h or h in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            return False
+        try:
+            raw_buf = (ctypes.c_ubyte * 290).from_buffer_copy(pkt)
+            any_ok = bool(hid.HidD_SetFeature(h, raw_buf, 290))
+            for port in range(4):
+                if persist or port not in self._msi_gen2_templates:
+                    raw_g2 = (ctypes.c_ubyte * 302)(*([0x90 + port] + [0xFF] * 301))
+                    if hid.HidD_GetFeature(h, raw_g2, 302):
+                        self._msi_gen2_templates[port] = bytes(raw_g2)
+                tmpl = self._msi_gen2_templates.get(port)
+                if not tmpl:
+                    continue
+                g2_pkt = self._build_msi_800_gen2_packet(
+                    tmpl, r, g, b, brightness=brightness, off=off, mode=mode, store=persist
+                )
+                if g2_pkt is not None:
+                    g2_buf = (ctypes.c_ubyte * 302).from_buffer_copy(g2_pkt)
+                    if hid.HidD_SetFeature(h, g2_buf, 302):
+                        any_ok = True
+            return any_ok
+        finally:
+            kernel32.CloseHandle(h)
+
+    @staticmethod
+    def _build_gamepower_24g_packet(
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        off: bool = False,
+        mode: str = "static",
+    ) -> bytes:
+        """Build the 33-byte Output Report for GamePower Sense TKL 2.4G (VID_05AC&PID_024F&MI_03)."""
+        hw_mode = (
+            0
+            if (off or brightness <= 0 or (mode != "spectrum" and r == 0 and g == 0 and b == 0))
+            else (8 if mode == "spectrum" else 1)
+        )
+        buf = bytearray(33)
+        buf[0] = 0x00  # Report ID
+        buf[1] = 0x05
+        buf[2] = 0x10
+        buf[3] = 0x00
+        buf[4] = hw_mode
+        if hw_mode != 0:
+            buf[5] = int(r) & 0xFF
+            buf[6] = int(g) & 0xFF
+            buf[7] = int(b) & 0xFF
+            buf[12] = 1 if hw_mode == 8 else 0
+            # Static/breathing/ambilight colors are already scaled by brightness; keep HW brightness at 5 to avoid double-dimming.
+            buf[13] = max(1, min(5, int(round(brightness / 20.0)))) if hw_mode == 8 else 5
+            buf[14] = 3  # speed (1..5)
+            buf[15] = 0  # direction
+        buf[18] = 0xAA
+        buf[19] = 0x55
+        buf[32] = sum(buf[0:32]) & 0xFF
+        return bytes(buf)
+
+    @staticmethod
+    def _build_gamepower_usb_packets(
+        r: int,
+        g: int,
+        b: int,
+        brightness: int = 100,
+        off: bool = False,
+        mode: str = "static",
+    ) -> list[bytes]:
+        """Build the 5x65-byte Feature Report sequence for GamePower Sense TKL USB (VID_0C45&PID_8003&MI_00)."""
+        hw_mode = (
+            0
+            if (off or brightness <= 0 or (mode != "spectrum" and r == 0 and g == 0 and b == 0))
+            else (8 if mode == "spectrum" else 1)
+        )
+        p1 = bytearray(65)
+        p1[1], p1[2] = 0x04, 0x18
+
+        p2 = bytearray(65)
+        p2[1], p2[2], p2[9] = 0x04, 0x13, 0x01
+
+        p3 = bytearray(65)
+        p3[1] = hw_mode
+        if hw_mode != 0:
+            p3[2] = int(r) & 0xFF
+            p3[3] = int(g) & 0xFF
+            p3[4] = int(b) & 0xFF
+            p3[9] = 1 if hw_mode == 8 else 0
+            p3[10] = max(1, min(5, int(round(brightness / 20.0)))) if hw_mode == 8 else 5
+            p3[11] = 3
+            p3[12] = 0
+        p3[15] = 0xAA
+        p3[16] = 0x55
+
+        p4 = bytearray(65)
+        p4[1], p4[2] = 0x04, 0x02
+
+        p5 = bytearray(65)
+        p5[1], p5[2] = 0x04, 0xF0
+        return [bytes(p1), bytes(p2), bytes(p3), bytes(p4), bytes(p5)]
+
+    def _gamepower_send_24g(
+        self,
+        path: str,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int,
+        off: bool,
+        mode: str,
+        persist: bool,
+    ) -> bool:
+        from ctypes import wintypes as wt
+
+        pkt = self._build_gamepower_24g_packet(r, g, b, brightness=brightness, off=off, mode=mode)
+        hw_mode = pkt[4]
+        if not persist and hw_mode == 8 and self._gp_last_spectrum == (hw_mode, pkt[13]):
+            return True
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.WriteFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        kernel32.WriteFile.restype = wt.BOOL
+
+        h = kernel32.CreateFileW(path, 0xC0000000, 3, None, 3, 0, None)
+        if not h or h in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            return False
+        try:
+            elapsed = time.monotonic() - self._gp_last_send_ts
+            if elapsed < 0.035:
+                time.sleep(0.035 - elapsed)
+            raw_buf = (ctypes.c_ubyte * 33).from_buffer_copy(pkt)
+            written = wt.DWORD(0)
+            ok = bool(kernel32.WriteFile(h, raw_buf, 33, ctypes.byref(written), None)) and int(written.value) == 33
+            self._gp_last_send_ts = time.monotonic()
+            if ok:
+                self._gp_last_spectrum = (hw_mode, pkt[13]) if hw_mode == 8 else None
+            return ok
+        finally:
+            kernel32.CloseHandle(h)
+
+    def _gamepower_send_usb(
+        self,
+        path: str,
+        r: int,
+        g: int,
+        b: int,
+        brightness: int,
+        off: bool,
+        mode: str,
+        persist: bool,
+    ) -> bool:
+        from ctypes import wintypes as wt
+
+        pkts = self._build_gamepower_usb_packets(r, g, b, brightness=brightness, off=off, mode=mode)
+        hw_mode = pkts[2][1]
+        if not persist and hw_mode == 8 and self._gp_last_spectrum == (hw_mode, pkts[2][10]):
+            return True
+
+        hid = ctypes.windll.hid
+        kernel32 = ctypes.windll.kernel32
+        hid.HidD_SetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        h = kernel32.CreateFileW(path, 0, 3, None, 3, 0, None)
+        if not h or h in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            return False
+        try:
+            for pkt in pkts:
+                raw_buf = (ctypes.c_ubyte * 65).from_buffer_copy(pkt)
+                if not hid.HidD_SetFeature(h, raw_buf, 65):
+                    return False
+                time.sleep(0.015)
+            self._gp_last_spectrum = (hw_mode, pkts[2][10]) if hw_mode == 8 else None
+            return True
+        finally:
+            kernel32.CloseHandle(h)
 
     @staticmethod
     def _enum_hid_interfaces() -> list[dict[str, Any]]:
@@ -1026,7 +1833,7 @@ class DirectUsbHidRgbClient:
         guid = _GUID()
         hid.HidD_GetHidGuid(ctypes.byref(guid))
         hdev = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)
-        if not hdev or hdev in (-1, 0xFFFFFFFFFFFFFFFF):
+        if not hdev or hdev in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
             return []
 
         items: list[dict[str, Any]] = []
@@ -1048,10 +1855,16 @@ class DirectUsbHidRgbClient:
                     continue
                 path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
                 plow = path.lower()
-                if "vid_1532" not in plow and "vid_258a" not in plow:
+                if not (
+                    "vid_1532" in plow
+                    or "vid_258a" in plow
+                    or ("vid_05ac" in plow and "pid_024f" in plow)
+                    or ("vid_0c45" in plow and "pid_8003" in plow)
+                    or ("vid_0db0" in plow and "pid_0076" in plow)
+                ):
                     continue
                 h = kernel32.CreateFileW(path, 0, 3, None, 3, 0, None)
-                if not h or h in (-1, 0xFFFFFFFFFFFFFFFF):
+                if not h or h in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
                     continue
                 try:
                     attr = _ATTR(Size=ctypes.sizeof(_ATTR))
@@ -1059,21 +1872,32 @@ class DirectUsbHidRgbClient:
                         continue
                     ppd = ctypes.c_void_p()
                     feat_len = 0
+                    out_len = 0
+                    in_len = 0
                     up = 0
+                    usage = 0
                     if hid.HidD_GetPreparsedData(h, ctypes.byref(ppd)):
                         caps = _CAPS()
                         hid.HidP_GetCaps(ppd, ctypes.byref(caps))
                         feat_len = int(caps.FeatureReportByteLength)
+                        out_len = int(caps.OutputReportByteLength)
+                        in_len = int(caps.InputReportByteLength)
                         up = int(caps.UsagePage)
+                        usage = int(caps.Usage)
                         hid.HidD_FreePreparsedData(ppd)
-                    if feat_len > 0:
+                    vid_s = f"{attr.VendorID:04X}"
+                    pid_s = f"{attr.ProductID:04X}"
+                    if feat_len > 0 or (vid_s == "05AC" and pid_s == "024F" and up == 0xFF60 and out_len == 33):
                         items.append(
                             {
-                                "vid": f"{attr.VendorID:04X}",
-                                "pid": f"{attr.ProductID:04X}",
+                                "vid": vid_s,
+                                "pid": pid_s,
                                 "path": path,
                                 "feat_len": feat_len,
+                                "out_len": out_len,
+                                "in_len": in_len,
                                 "usage_page": up,
+                                "usage": usage,
                             }
                         )
                 finally:
@@ -1121,9 +1945,10 @@ class DirectUsbHidRgbClient:
         off: bool = False,
         mode: str = "static",
         persist: bool = True,
+        skip_vids: set[str] | None = None,
     ) -> dict[str, Any]:
         if os.name != "nt":
-            return {"ok": False, "devices": []}
+            return {"ok": False, "count": 0, "devices": [], "vid_pids": []}
 
         from ctypes import wintypes as wt
 
@@ -1132,51 +1957,105 @@ class DirectUsbHidRgbClient:
         hid.HidD_SetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
         kernel32.CreateFileW.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        skip_v = {v.upper() for v in (skip_vids or ())}
 
         with self._lock:
             interfaces = self._enum_hid_interfaces()
             updated: list[str] = []
+            handled_vid_pids: list[str] = []
 
             # 1) Razer Direct USB HID (91-byte Feature Report)
-            for item in interfaces:
-                if item["vid"] != "1532" or item["feat_len"] != 91:
-                    continue
-                vid_pid = f"{item['vid']}:{item['pid']}"
-                model_name, known_cat = MODEL_PID_DB.get((item["vid"], item["pid"]), ("Razer RGB Cihazı", "mouse"))
-                if target == "keyboard" and known_cat != "keyboard":
-                    continue
-                if target == "mouse" and known_cat != "mouse":
-                    continue
+            if "1532" not in skip_v:
+                for item in interfaces:
+                    if item["vid"] != "1532" or item["feat_len"] != 91:
+                        continue
+                    vid_pid = f"{item['vid']}:{item['pid']}"
+                    model_name, known_cat = MODEL_PID_DB.get((item["vid"], item["pid"]), ("Razer RGB Cihazı", "mouse"))
+                    if target == "keyboard" and known_cat != "keyboard":
+                        continue
+                    if target == "mouse" and known_cat != "mouse":
+                        continue
 
-                h = kernel32.CreateFileW(item["path"], 0, 3, None, 3, 0, None)
-                if not h or h in (-1, 0xFFFFFFFFFFFFFFFF):
-                    continue
-                try:
-                    varstore = 0x01 if persist else 0x00
-                    if off or brightness <= 0:
-                        ext_args = [varstore, 0x00, 0x00, 0x00, 0x00, 0x00]
-                        cls_args = [varstore, 0x00, 0x00]
-                    else:
-                        ext_args = [varstore, 0x00, 0x01, 0x00, 0x00, 0x01, r & 0xFF, g & 0xFF, b & 0xFF]
-                        cls_args = [varstore, 0x00, 0x06, r & 0xFF, g & 0xFF, b & 0xFF]
+                    h = kernel32.CreateFileW(item["path"], 0, 3, None, 3, 0, None)
+                    if not h or h in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+                        continue
+                    try:
+                        varstore = 0x01 if persist else 0x00
+                        if off or brightness <= 0:
+                            ext_args = [varstore, 0x00, 0x00, 0x00, 0x00, 0x00]
+                            cls_args = [varstore, 0x00, 0x00]
+                        else:
+                            ext_args = [varstore, 0x00, 0x01, 0x00, 0x00, 0x01, r & 0xFF, g & 0xFF, b & 0xFF]
+                            cls_args = [varstore, 0x00, 0x06, r & 0xFF, g & 0xFF, b & 0xFF]
 
-                    applied_this = False
-                    for tx in (0x1F, 0xFF, 0x3F):
-                        st = self._razer_send_packet(h, tx, 0x0F, 0x02, ext_args)
-                        if st == 0x02:
-                            applied_this = True
+                        applied_this = False
+                        tx_ok = 0x1F
+                        resp_tx: int | None = None
+                        last_st = -1
+                        for tx in (0x1F, 0xFF, 0x3F):
+                            st = self._razer_send_packet(h, tx, 0x0F, 0x02, ext_args)
+                            last_st = st
+                            if st == 0x02:
+                                applied_this = True
+                                tx_ok = tx
+                                break
+                            if st == 0x03 and resp_tx is None:
+                                resp_tx = tx
+                                break
+                        if applied_this and not off and brightness > 0:
+                            bri_255 = max(1, min(255, int(round(brightness * 2.55))))
+                            self._razer_send_packet(h, tx_ok, 0x0F, 0x04, [varstore, 0x00, bri_255])
+                        elif not applied_this and resp_tx is not None:
+                            bri_255 = max(1, min(255, int(round(brightness * 2.55))))
+                            for zid in (0x01, 0x04, 0x0A):  # Scroll Wheel, Logo, Underglow (e.g. Cobra Pro)
+                                zargs = list(ext_args)
+                                zargs[1] = zid
+                                if self._razer_send_packet(h, resp_tx, 0x0F, 0x02, zargs) == 0x02:
+                                    applied_this = True
+                                    if not off and brightness > 0:
+                                        self._razer_send_packet(h, resp_tx, 0x0F, 0x04, [varstore, zid, bri_255])
+                        if not applied_this and last_st != 0x04:
+                            st2 = self._razer_send_packet(h, 0xFF, 0x03, 0x01, cls_args)
+                            if st2 == 0x02:
+                                applied_this = True
+                        if applied_this:
+                            if model_name not in updated:
+                                updated.append(model_name)
+                            if vid_pid not in handled_vid_pids:
+                                handled_vid_pids.append(vid_pid)
+                    finally:
+                        kernel32.CloseHandle(h)
+
+            # 2) GamePower Sense TKL Direct USB HID (2.4G 05AC:024F MI_03 WriteFile / USB 0C45:8003 SetFeature)
+            if target in ("all", "keyboard"):
+                gp_24g = [
+                    it
+                    for it in interfaces
+                    if it["vid"] == "05AC"
+                    and it["pid"] == "024F"
+                    and it.get("usage_page") == 0xFF60
+                    and it.get("out_len") == 33
+                ]
+                gp_usb = [it for it in interfaces if it["vid"] == "0C45" and it["pid"] == "8003" and it["feat_len"] == 65]
+                if "05AC" not in skip_v:
+                    for item in gp_24g:
+                        if self._gamepower_send_24g(item["path"], r, g, b, brightness, off, mode, persist):
+                            if "GamePower Sense TKL" not in updated:
+                                updated.append("GamePower Sense TKL")
+                            if "05AC:024F" not in handled_vid_pids:
+                                handled_vid_pids.append("05AC:024F")
                             break
-                    if not applied_this:
-                        st2 = self._razer_send_packet(h, 0xFF, 0x03, 0x01, cls_args)
-                        if st2 == 0x02:
-                            applied_this = True
-                    if applied_this and model_name not in updated:
-                        updated.append(model_name)
-                finally:
-                    kernel32.CloseHandle(h)
+                if "0C45" not in skip_v:
+                    for item in gp_usb:
+                        if self._gamepower_send_usb(item["path"], r, g, b, brightness, off, mode, persist):
+                            if "GamePower Sense TKL" not in updated:
+                                updated.append("GamePower Sense TKL")
+                            if "0C45:8003" not in handled_vid_pids:
+                                handled_vid_pids.append("0C45:8003")
+                            break
 
-            # 2) SinoWealth Direct USB HID (VID_258A: Report 0x0A 42B + 0x0B 127B + 0x0C 1921B)
-            sw_items = [it for it in interfaces if it["vid"] == "258A"]
+            # 3) SinoWealth Direct USB HID (VID_258A: Report 0x0A 42B + 0x0B 127B + 0x0C 1921B)
+            sw_items = [it for it in interfaces if it["vid"] == "258A"] if "258A" not in skip_v else []
             if sw_items and target in ("all", "keyboard"):
                 by_len = {it["feat_len"]: it["path"] for it in sw_items}
                 if 42 in by_len:
@@ -1187,7 +2066,7 @@ class DirectUsbHidRgbClient:
                     # Update 0x0B 42-slot RGB palette if present
                     if 127 in by_len and not off:
                         hb = kernel32.CreateFileW(by_len[127], 0, 3, None, 3, 0, None)
-                        if hb and hb not in (-1, 0xFFFFFFFFFFFFFFFF):
+                        if hb and hb not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
                             try:
                                 pkt_b = (ctypes.c_ubyte * 127)()
                                 pkt_b[0] = 0x0B
@@ -1200,7 +2079,7 @@ class DirectUsbHidRgbClient:
                     # Update 0x0C per-key RGB buffer on one-shot static sync
                     if 1921 in by_len and persist and not off:
                         hc = kernel32.CreateFileW(by_len[1921], 0, 3, None, 3, 0, None)
-                        if hc and hc not in (-1, 0xFFFFFFFFFFFFFFFF):
+                        if hc and hc not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
                             try:
                                 pkt_c = (ctypes.c_ubyte * 1921)()
                                 pkt_c[0] = 0x0C
@@ -1211,7 +2090,7 @@ class DirectUsbHidRgbClient:
                                 kernel32.CloseHandle(hc)
 
                     ha = kernel32.CreateFileW(by_len[42], 0, 3, None, 3, 0, None)
-                    if ha and ha not in (-1, 0xFFFFFFFFFFFFFFFF):
+                    if ha and ha not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
                         try:
                             pkt_a = (ctypes.c_ubyte * 42)()
                             pkt_a[0] = 0x0A
@@ -1226,10 +2105,24 @@ class DirectUsbHidRgbClient:
                                 pid0 = sw_items[0]["pid"]
                                 kb_name = MODEL_PID_DB.get(("258A", pid0), ("SinoWealth RGB Klavye", "keyboard"))[0]
                                 updated.append(kb_name)
+                                vp = f"258A:{pid0}"
+                                if vp not in handled_vid_pids:
+                                    handled_vid_pids.append(vp)
                         finally:
                             kernel32.CloseHandle(ha)
 
-            return {"ok": len(updated) > 0, "count": len(updated), "devices": updated}
+            # 4) MSI 800-series Mystic Light Direct USB HID (0DB0:0076, 290-byte 0x50 Feature Report)
+            if target in ("all", "case") and "0DB0" not in skip_v:
+                msi_items = [it for it in interfaces if it["vid"] == "0DB0" and it["pid"] == "0076" and it["feat_len"] >= 290]
+                for item in msi_items:
+                    if self._msi_800_send(item["path"], r, g, b, brightness, off, mode, persist):
+                        if "MSI Mystic Light (Anakart & Kasa Fanları)" not in updated:
+                            updated.append("MSI Mystic Light (Anakart & Kasa Fanları)")
+                        if "0DB0:0076" not in handled_vid_pids:
+                            handled_vid_pids.append("0DB0:0076")
+                        break
+
+            return {"ok": len(updated) > 0, "count": len(updated), "devices": updated, "vid_pids": handled_vid_pids}
 
 
 class PeripheralHub:
@@ -1241,6 +2134,8 @@ class PeripheralHub:
         self._steelseries = SteelSeriesGameSenseClient()
         self._logitech = LogitechLedClient()
         self._direct_hid = DirectUsbHidRgbClient()
+        self._msi_lk = MsiLightKeeperClient()
+        self._msi_gpu = MsiNvGpuI2cClient()
         self._scan_cache: dict[str, Any] = {"ts": 0.0, "data": None}
         self._effect_stop = threading.Event()
         self._effect_thread: threading.Thread | None = None
@@ -1262,6 +2157,11 @@ class PeripheralHub:
 
         devices_by_id: dict[str, dict[str, Any]] = {}
         drivers: list[dict[str, Any]] = []
+        icue_running = False
+        ledkeeper_running = False
+        msi_ml_service_running = False
+        gpu_items: list[dict[str, Any]] = []
+        self._scan_note = ""
 
         if os.name == "nt":
             ps_script = r"""
@@ -1269,12 +2169,17 @@ class PeripheralHub:
 $pnp = Get-PnpDevice -Status OK -Class Keyboard,Mouse,HIDClass -ErrorAction SilentlyContinue |
   Where-Object { $_.InstanceId -match 'VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}' } |
   Select-Object Class, FriendlyName, InstanceId
+$gpus = Get-PnpDevice -Status OK -Class Display -ErrorAction SilentlyContinue |
+  Select-Object FriendlyName, InstanceId
 $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*,
                          HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*,
                          HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
   Where-Object { $_.DisplayName } |
   Select-Object DisplayName, InstallLocation, DisplayIcon
-@{ pnp = @($pnp); apps = @($apps) } | ConvertTo-Json -Depth 3 -Compress
+$icue = @(Get-Process -Name iCUE -ErrorAction SilentlyContinue).Count -gt 0
+$ledkeeper = @(Get-Process -Name LEDKeeper2 -ErrorAction SilentlyContinue).Count -gt 0
+$msiml = @(Get-Process -Name Mystic_Light_Service,LightKeeperService -ErrorAction SilentlyContinue).Count -gt 0
+@{ pnp = @($pnp); gpus = @($gpus); apps = @($apps); icue = $icue; ledkeeper = $ledkeeper; msiml = $msiml } | ConvertTo-Json -Depth 3 -Compress
 """
             try:
                 proc = subprocess.run(
@@ -1287,6 +2192,12 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
                 parsed = json.loads(raw_json) if raw_json.startswith("{") else {}
             except Exception:
                 parsed = {}
+
+            icue_running = bool(parsed.get("icue"))
+            ledkeeper_running = bool(parsed.get("ledkeeper"))
+            msi_ml_service_running = bool(parsed.get("msiml"))
+            self._msi_lk.set_ledkeeper_running(ledkeeper_running)
+            gpu_items = [g for g in (parsed.get("gpus") or []) if isinstance(g, dict)]
 
             for item in parsed.get("pnp") or []:
                 if not isinstance(item, dict):
@@ -1319,11 +2230,24 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
                 # Prefer specific friendly names (e.g. "Razer Mamba Elite") over generic "HID Klavye Aygıtı"
                 is_generic = any(
                     g in fname.lower()
-                    for g in ("hid uyumlu", "hid-compliant", "usb giriş", "usb input", "hid klavye", "hid fare")
+                    for g in (
+                        "hid uyumlu",
+                        "hid-compliant",
+                        "usb giriş",
+                        "usb input",
+                        "hid klavye",
+                        "hid fare",
+                        "hid keyboard",
+                        "hid mouse",
+                    )
                 )
                 best_model = known_model or (fname if not is_generic else "")
                 if existing:
-                    if existing["category"] == "hid" and cat in ("mouse", "keyboard"):
+                    if known_cat:
+                        existing["category"] = known_cat
+                    elif existing["category"] == "hid" and cat in ("mouse", "keyboard"):
+                        existing["category"] = cat
+                    elif not is_generic and pnp_class in ("Mouse", "Keyboard") and cat in ("mouse", "keyboard"):
                         existing["category"] = cat
                     if best_model and (existing["is_generic"] or len(best_model) > len(existing["model"])):
                         existing["model"] = best_model
@@ -1390,13 +2314,49 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         steelseries_live = self._steelseries.is_installed() and self._steelseries.is_available()
         logitech_installed = self._logitech.is_installed()
         orgb_controllers = self._openrgb.list_controllers() if openrgb_live else []
-        orgb_ids = {c["vid_pid"] for c in orgb_controllers if c.get("vid_pid")}
+        orgb_by_id = {c["vid_pid"]: c for c in orgb_controllers if c.get("vid_pid")}
         direct_hid_ids = self._direct_hid.supported_vid_pids()
+        synapse_live = chroma_live and self._chroma.synapse_running()
+        chroma_apps_enabled = _is_razer_chroma_apps_enabled()
+        wdl_blocks_razer = _is_windows_lighting_blocking_razer()
         for dev in devices:
-            if dev["id"] in direct_hid_ids:
-                dev["control"], dev["control_note"] = "direct_hid", "RGB kontrolü: Doğrudan USB HID (Sürücüsüz Aktif)"
-            elif dev["id"] in orgb_ids:
-                dev["control"], dev["control_note"] = "openrgb", "RGB kontrolü: OpenRGB"
+            hid_kind = direct_hid_ids.get(dev["id"])
+            if hid_kind in ("gamepower_24g_hid", "gamepower_usb_hid"):
+                dev["brand"] = "GamePower"
+                dev["model"] = "GamePower Sense TKL"
+                dev["category"] = "keyboard"
+                dev["ecosystem"] = "direct_hid"
+                dev["control"], dev["control_note"] = "direct_hid", "RGB kontrolü: Doğrudan USB HID (GamePower Sense TKL)"
+            elif hid_kind == "msi_800_hid":
+                dev["brand"] = "MSI"
+                dev["model"] = "MSI Mystic Light (Anakart & Kasa Fanları)"
+                dev["category"] = "motherboard"
+                dev["ecosystem"] = "direct_hid"
+                dev["control"], dev["control_note"] = "direct_hid", (
+                    "RGB kontrolü: Doğrudan MSI USB HID (Anakart & ARGB Fanlar)"
+                )
+            elif dev["vid"] == "1532" and synapse_live and not wdl_blocks_razer and chroma_apps_enabled:
+                dev["control"], dev["control_note"] = "razer_chroma", "RGB kontrolü: Razer Chroma SDK (Synapse)"
+            elif dev["vid"] == "1532" and (wdl_blocks_razer or not chroma_apps_enabled) and dev["id"] in orgb_by_id:
+                reason = (
+                    "Windows Dinamik Aydınlatma Razer Chroma'yı engelliyor"
+                    if wdl_blocks_razer
+                    else "Razer Chroma Connect kapalı"
+                )
+                dev["control"], dev["control_note"] = "openrgb", f"RGB kontrolü: OpenRGB ({reason})"
+            elif hid_kind:
+                note = "RGB kontrolü: Doğrudan USB HID (Sürücüsüz Aktif)"
+                if dev["vid"] == "1532" and wdl_blocks_razer:
+                    note += " — Windows Dinamik Aydınlatma etkin; gerekirse Windows'tan kapatın"
+                dev["control"], dev["control_note"] = "direct_hid", note
+            elif dev["id"] in orgb_by_id:
+                ctrl_leds = int(orgb_by_id[dev["id"]].get("leds") or 0)
+                if ctrl_leds <= 0:
+                    dev["control"], dev["control_note"] = "pending", (
+                        "OpenRGB'de LED sayısı 0 — ilk renk eşitlemede otomatik boyutlandırılır veya OpenRGB'den LED sayısı girilebilir."
+                    )
+                else:
+                    dev["control"], dev["control_note"] = "openrgb", "RGB kontrolü: OpenRGB"
             elif dev["vid"] == "1532" and chroma_live:
                 dev["control"], dev["control_note"] = "razer_chroma", "RGB kontrolü: Razer Chroma"
             elif dev["vid"] == "1038" and steelseries_live:
@@ -1428,7 +2388,19 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         for idx, ctrl in enumerate(orgb_controllers):
             if ctrl.get("vid_pid") and ctrl["vid_pid"] in known_ids:
                 continue
-            type_label = _ORGB_TYPE_LABELS.get(int(ctrl.get("type", -1)), "RGB Ekipman")
+            ctrl_type = int(ctrl.get("type", -1))
+            type_label = _ORGB_TYPE_LABELS.get(ctrl_type, "RGB Ekipman")
+            ctrl_cat = _ORGB_TYPE_CATEGORIES.get(ctrl_type, "hid")
+            ctrl_leds = int(ctrl.get("leds") or 0)
+            if ctrl_leds <= 0:
+                ctrl_status = "pending"
+                ctrl_note = (
+                    f"OpenRGB'de LED sayısı 0 — ilk renk eşitlemede otomatik boyutlandırılır "
+                    f"veya OpenRGB'den {type_label} bölgelerine LED sayısı girilebilir"
+                )
+            else:
+                ctrl_status = "openrgb"
+                ctrl_note = f"RGB kontrolü: OpenRGB ({type_label})"
             devices.append(
                 {
                     "id": ctrl.get("vid_pid") or f"openrgb-{idx}",
@@ -1436,24 +2408,186 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
                     "pid": (ctrl.get("vid_pid") or ":").split(":")[1],
                     "brand": type_label,
                     "model": ctrl.get("name") or type_label,
-                    "category": "hid",
+                    "category": ctrl_cat,
                     "ecosystem": "openrgb",
-                    "control": "openrgb",
-                    "control_note": f"RGB kontrolü: OpenRGB ({type_label})",
+                    "control": ctrl_status,
+                    "control_note": ctrl_note,
                 }
             )
+
+        # Detect MSI PCIe GPUs (e.g. RTX 5060 Ti with SUBSYS_....1462) when OpenRGB does not expose them
+        lightkeeper_live = self._msi_lk.is_available()
+        msi_lk_exe = self._msi_lk.find_ledkeeper_exe()
+        nv_gpu = self._msi_gpu.detect_gpu()
+        if not any(d.get("category") == "gpu" for d in devices):
+            added_gpu = False
+            for g_item in gpu_items:
+                giid = str(g_item.get("InstanceId") or "").upper()
+                sm = _PCI_SUBSYS_RE.search(giid)
+                if not sm or sm.group(3)[4:8] != "1462":
+                    continue
+                g_vid, g_pid = sm.group(1), sm.group(2)
+                g_name = str(g_item.get("FriendlyName") or "").strip() or "MSI Ekran Kartı"
+                g_low = g_name.lower()
+                if "radeon(tm) graphics" in g_low or (g_vid == "1002" and "rx " not in g_low):
+                    continue
+                if nv_gpu is not None and g_vid == "10DE":
+                    g_eco = "msi_gpu_i2c"
+                    g_ctrl, g_note = "msi_gpu_i2c", "RGB kontrolü: Doğrudan MSI GPU I2C (NvAPI)"
+                elif ledkeeper_running and lightkeeper_live:
+                    g_eco = "msi_lightkeeper"
+                    g_ctrl, g_note = "msi_lightkeeper", "RGB kontrolü: MSI Mystic Light (LightKeeper SDK)"
+                else:
+                    g_eco = "msi_lightkeeper"
+                    g_ctrl = "pending"
+                    g_note = (
+                        "MSI ekran kartı RGB kontrolü için Mystic Light servisi (LEDKeeper2) başlatılmalı."
+                        if msi_lk_exe is not None
+                        else "MSI ekran kartı RGB kontrolü için MSI Center (Mystic Light) kurulmalı."
+                    )
+                devices.append(
+                    {
+                        "id": f"{g_vid}:{g_pid}",
+                        "vid": g_vid,
+                        "pid": g_pid,
+                        "brand": "MSI",
+                        "model": g_name,
+                        "category": "gpu",
+                        "ecosystem": g_eco,
+                        "control": g_ctrl,
+                        "control_note": g_note,
+                    }
+                )
+                added_gpu = True
+            if not added_gpu and nv_gpu is not None:
+                devices.append(
+                    {
+                        "id": f"{nv_gpu['vid']}:{nv_gpu['pid']}",
+                        "vid": nv_gpu["vid"],
+                        "pid": nv_gpu["pid"],
+                        "brand": "MSI",
+                        "model": nv_gpu["name"],
+                        "category": "gpu",
+                        "ecosystem": "msi_gpu_i2c",
+                        "control": "msi_gpu_i2c",
+                        "control_note": "RGB kontrolü: Doğrudan MSI GPU I2C (NvAPI)",
+                    }
+                )
+
+        cat_rank = {
+            "keyboard": 0,
+            "mouse": 1,
+            "headset": 2,
+            "mousepad": 3,
+            "motherboard": 4,
+            "ram": 5,
+            "gpu": 6,
+            "cooler": 7,
+            "led_strip": 8,
+            "case": 9,
+        }
+        devices.sort(key=lambda d: (cat_rank.get(d["category"], 10), d["brand"]))
+
+        conflicts: list[dict[str, str]] = []
+        notes: list[str] = []
+        if wdl_blocks_razer and any(d["vid"] == "1532" for d in devices):
+            conflicts.append(
+                {
+                    "id": "razer_wdl",
+                    "severity": "warn",
+                    "title": "Windows Dinamik Aydınlatma Razer'ı Engelliyor",
+                    "description": "Windows 11 önceliği ele aldığı için Razer farenin rengi değişmiyor.",
+                    "action": "fix_razer_wdl",
+                    "button_label": "Razer Önceliğini Düzelt",
+                }
+            )
+            notes.append(
+                "Windows Dinamik Aydınlatma Razer'ı engelliyor: Ayarlar > Kişiselleştirme > Dinamik Aydınlatma "
+                "bölümünden Razer'ı üste alın veya mouse için Dinamik Aydınlatma'yı kapatın."
+            )
         if openrgb_live and not self._openrgb_elevated:
-            msi_present = any(d["vid"] in _MSI_VIDS for d in devices) or _has_msi_gpu()
-            if msi_present:
-                self._scan_note = (
+            msi_pending = any(
+                (d["vid"] in _MSI_VIDS or d.get("category") == "gpu")
+                and d.get("control") not in ("direct_hid", "msi_lightkeeper", "msi_gpu_i2c")
+                for d in devices
+            )
+            if msi_pending:
+                notes.append(
                     "MSI ekran kartı / RAM RGB'si için OpenRGB'yi 'Yönetici Olarak Başlat' ile açın; "
                     "MSI Center (Mystic Light) açıksa kapatın."
                 )
+        if synapse_live and not chroma_apps_enabled and any(d["vid"] == "1532" for d in devices):
+            conflicts.append(
+                {
+                    "id": "razer_chroma_disabled",
+                    "severity": "warn",
+                    "title": "Razer Synapse Chroma Connect Kapalı",
+                    "description": "Synapse 4 Chroma Connect (Apps) kapalı olduğu için Razer fareyi kilitliyor. Synapse'ı kapatın veya Synapse > Connect > Apps ayarını açın.",
+                    "action": "close_razer_synapse",
+                    "button_label": "Razer Synapse'ı Kapat",
+                }
+            )
+            notes.append(
+                "Razer Synapse 4 'Chroma Connect (Apps)' kapalı olduğu için Razer RGB komutları engelleniyor."
+            )
+        if icue_running and any(
+            ("corsair" in str(d.get("model") or "").lower() or d.get("category") == "ram") and d.get("control") == "openrgb"
+            for d in devices
+        ):
+            conflicts.append(
+                {
+                    "id": "corsair_icue",
+                    "severity": "warn",
+                    "title": "Corsair iCUE RAM Rengini Geri Alıyor",
+                    "description": "iCUE arka planda çalıştığı için OpenRGB ile ayarlanan RAM rengini eski haline çeviriyor.",
+                    "action": "close_icue",
+                    "button_label": "iCUE Çakışmasını Kapat",
+                }
+            )
+            notes.append(
+                "Corsair iCUE çalışıyor; RAM RGB'sinin OpenRGB ile eşitlenmesi için iCUE'yu kapatın "
+                "veya iCUE SDK çakışmasını devre dışı bırakın."
+            )
+        if "0DB0:0076" in direct_hid_ids and (msi_ml_service_running or ledkeeper_running):
+            # MSI Center's Mystic Light service keeps re-writing the onboard zones (0x50 report)
+            # many times per second, so the direct HID colour is overwritten almost instantly.
+            conflicts.append(
+                {
+                    "id": "msi_mystic_light_override",
+                    "severity": "warn",
+                    "title": "MSI Center Anakart Rengini Eziyor",
+                    "description": (
+                        "MSI Center (Mystic Light) arka planda anakart RGB'sine sürekli kendi efektini yazıyor. "
+                        "Anakart ve fanlar doğrudan USB HID ile, ekran kartı doğrudan I2C ile kontrol edildiği için "
+                        "Mystic Light servislerini durdurun."
+                    ),
+                    "action": "stop_msi_mystic_light",
+                    "button_label": "Mystic Light Servisini Durdur",
+                }
+            )
+            notes.append(
+                "MSI Center (Mystic Light) çalışıyor ve anakart RGB'sini sürekli eziyor; eşitleme için Mystic Light'ı durdurun."
+            )
+        elif msi_lk_exe is not None and any(
+            d.get("category") == "gpu" and d.get("ecosystem") == "msi_lightkeeper" and d.get("control") == "pending"
+            for d in devices
+        ):
+            conflicts.append(
+                {
+                    "id": "msi_ledkeeper",
+                    "severity": "info",
+                    "title": "MSI Ekran Kartı RGB Servisi Kapalı",
+                    "description": "MSI ekran kartı RGB eşitlemesi için Mystic Light (LEDKeeper2) servisi başlatılmalı.",
+                    "action": "start_msi_ledkeeper",
+                    "button_label": "Mystic Light Servisini Aç",
+                }
+            )
+        self._scan_note = " ".join(notes)
 
         cfg = custom_cfg or {}
         bridges = {
             "direct_hid": {
-                "name": "Doğrudan USB HID Sürücüsüz Köprü (Razer + SinoWealth)",
+                "name": "Doğrudan USB HID Sürücüsüz Köprü (Razer + GamePower + SinoWealth)",
                 "available": len(direct_hid_ids) > 0,
                 "installed": True,
                 "status": (
@@ -1496,12 +2630,29 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
                 "available": os.name == "nt",
                 "status": "Ayar yazılır, yalnızca destekleyen cihazlar uygular",
             },
+            "msi_lightkeeper": {
+                "name": "MSI Mystic Light (LightKeeper SDK)",
+                "available": ledkeeper_running and lightkeeper_live,
+                "installed": msi_lk_exe is not None,
+                "status": (
+                    "Aktif (RTX GPU & Mystic Light bağlı)"
+                    if (ledkeeper_running and lightkeeper_live)
+                    else ("Kurulu (LEDKeeper2 kapalı)" if msi_lk_exe is not None else "Kurulu Değil")
+                ),
+            },
+            "msi_gpu_i2c": {
+                "name": "Doğrudan MSI GPU I2C (NvAPI NV5000)",
+                "available": nv_gpu is not None,
+                "installed": nv_gpu is not None,
+                "status": f"Aktif ({nv_gpu['name']})" if nv_gpu is not None else "Uyumlu MSI NVIDIA GPU bekleniyor",
+            },
         }
 
         result = {
             "devices": devices,
             "drivers": drivers,
             "bridges": bridges,
+            "conflicts": conflicts,
             "custom_keyboard_driver": str(cfg.get("keyboard_driver_path") or ""),
             "custom_mouse_driver": str(cfg.get("mouse_driver_path") or ""),
             "custom_drivers": list(cfg.get("custom_drivers") or []),
@@ -1669,20 +2820,67 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         write_registry: bool = True,
         mode: str = "static",
     ) -> dict[str, Any]:
+        wdl_blocks_razer = _is_windows_lighting_blocking_razer()
+        chroma_apps_enabled = _is_razer_chroma_apps_enabled()
         chroma_res = self._chroma.apply_color(r, g, b, target=target, off=off)
-        direct_res = self._direct_hid.apply_color(
-            r, g, b, brightness=brightness, target=target, off=off, mode=mode, persist=write_registry
+        if wdl_blocks_razer and chroma_res.get("ok"):
+            chroma_res["blocked_by_windows_lighting"] = True
+        if not chroma_apps_enabled and chroma_res.get("ok"):
+            chroma_res["chroma_connect_disabled"] = True
+
+        chroma_owns_razer = (
+            bool(chroma_res.get("ok"))
+            and not wdl_blocks_razer
+            and chroma_apps_enabled
+            and target in ("all", "mouse", "keyboard")
         )
-        if self._openrgb.is_available():
-            openrgb_res = self._openrgb.apply_color(0 if off else r, 0 if off else g, 0 if off else b, target=target)
-            if openrgb_res.get("ok") and not openrgb_res.get("count") and not direct_res.get("ok"):
+        openrgb_avail = self._openrgb.is_available()
+
+        direct_skip_vids: set[str] = set()
+        if chroma_owns_razer or ((wdl_blocks_razer or not chroma_apps_enabled) and openrgb_avail):
+            direct_skip_vids.add("1532")
+        openrgb_skip_vids: set[str] = {"1532"} if chroma_owns_razer else set()
+
+        direct_res = self._direct_hid.apply_color(
+            r,
+            g,
+            b,
+            brightness=brightness,
+            target=target,
+            off=off,
+            mode=mode,
+            persist=write_registry,
+            skip_vids=direct_skip_vids,
+        )
+        handled_vid_pids = {str(vp).upper() for vp in (direct_res.get("vid_pids") or []) if vp}
+
+        if openrgb_avail:
+            openrgb_res = self._openrgb.apply_color(
+                0 if off else r,
+                0 if off else g,
+                0 if off else b,
+                target=target,
+                skip_vid_pids=handled_vid_pids,
+                skip_vids=openrgb_skip_vids,
+                prefer_persistent_mode=(mode == "static" and not off),
+            )
+            if (
+                openrgb_res.get("ok")
+                and not openrgb_res.get("count")
+                and not direct_res.get("ok")
+                and not chroma_res.get("ok")
+            ):
                 openrgb_res["error"] = "OpenRGB açık ama bu hedefe uyan RGB cihaz bulamadı."
         else:
             openrgb_res = {
                 "ok": False,
                 "count": 0,
                 "devices": [],
-                "error": "" if direct_res.get("ok") else ("OpenRGB çalışmıyor" + ("" if _find_openrgb_exe() else " (kurulu değil)") + "."),
+                "error": (
+                    ""
+                    if (direct_res.get("ok") or chroma_res.get("ok"))
+                    else ("OpenRGB çalışmıyor" + ("" if _find_openrgb_exe() else " (kurulu değil)") + ".")
+                ),
             }
         if direct_res.get("ok") and not chroma_res.get("ok"):
             chroma_res.pop("error", None)
@@ -1690,10 +2888,17 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         out = (0, 0, 0) if off else (r, g, b)
         steel_res = self._steelseries.apply_color(*out, target=target)
         logi_res = self._logitech.apply_color(*out, target=target)
+        msi_gpu_res = self._msi_gpu.apply_color(r, g, b, brightness=brightness, target=target, off=off, mode=mode)
+        if "0DB0:0076" in handled_vid_pids and msi_gpu_res.get("ok"):
+            # Board + GPU are already driven directly; poking LightKeeper only makes MSI Center
+            # re-assert its own lighting over our HID writes.
+            msi_lk_res: dict[str, Any] = {"ok": False, "skipped": True}
+        else:
+            msi_lk_res = self._msi_lk.apply_color(*out, target=target, off=off)
         # Registry writes are only for one-shot colours, not 6x/second animation frames.
         win_ok = _apply_windows_dynamic_lighting(r, g, b, brightness, off=off) if write_registry else False
 
-        results = (chroma_res, openrgb_res, steel_res, logi_res)
+        results = (chroma_res, openrgb_res, steel_res, logi_res, msi_lk_res, msi_gpu_res)
         hints = [str(res["error"]) for res in results if res.get("error")]
         changed = (
             bool(direct_res.get("ok"))
@@ -1701,6 +2906,8 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
             or int(openrgb_res.get("count") or 0) > 0
             or bool(steel_res.get("ok"))
             or bool(logi_res.get("ok"))
+            or bool(msi_lk_res.get("ok"))
+            or bool(msi_gpu_res.get("ok"))
         )
         summary = {
             "direct_hid": direct_res,
@@ -1708,6 +2915,8 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
             "openrgb": openrgb_res,
             "steelseries": steel_res,
             "logitech": logi_res,
+            "msi_lightkeeper": msi_lk_res,
+            "msi_gpu_i2c": msi_gpu_res,
             "windows_lighting": win_ok,
             "changed": changed,
             "hints": hints,
@@ -1734,7 +2943,7 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
     ) -> dict[str, Any]:
         """Synchronize RGB color/effect across all active peripheral backends."""
         clean_mode = mode if mode in ("static", "breathing", "spectrum", "ambilight", "off") else "static"
-        clean_target = target if target in ("all", "keyboard", "mouse") else "all"
+        clean_target = target if target in ("all", "keyboard", "mouse", "case") else "all"
         clean_bri = max(0, min(100, int(brightness)))
 
         self._stop_effect_loop()
@@ -1755,7 +2964,43 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
 
         if clean_mode == "static":
             r, g, b = parse_hex_color(color_hex, clean_bri)
-            res = self._push_single_rgb(r, g, b, clean_bri, clean_target, off=False)
+            res = self._push_single_rgb(r, g, b, clean_bri, clean_target, off=False, mode="static")
+            if int((res.get("openrgb") or {}).get("count") or 0) > 0:
+                self._scan_cache["ts"] = 0.0
+                ka_skip_vp = {
+                    str(vp).upper()
+                    for vp in ((res.get("direct_hid") or {}).get("vid_pids") or [])
+                    if vp
+                }
+                chroma_info = res.get("razer_chroma") or {}
+                ka_skip_v = (
+                    {"1532"}
+                    if (
+                        chroma_info.get("ok")
+                        and not chroma_info.get("blocked_by_windows_lighting")
+                        and not chroma_info.get("chroma_connect_disabled")
+                        and clean_target in ("all", "mouse", "keyboard")
+                    )
+                    else set()
+                )
+                self._effect_stop.clear()
+
+                def _keepalive_worker() -> None:
+                    while not self._effect_stop.wait(1.2):
+                        self._openrgb.apply_color(
+                            r,
+                            g,
+                            b,
+                            target=clean_target,
+                            skip_vid_pids=ka_skip_vp,
+                            skip_vids=ka_skip_v,
+                            prefer_persistent_mode=False,
+                        )
+
+                self._effect_thread = threading.Thread(
+                    target=_keepalive_worker, daemon=True, name="sqnova-rgb-keepalive"
+                )
+                self._effect_thread.start()
             return {"ok": True, "state": dict(self._state), "sync": res}
 
         # Dynamic animated modes: breathing, spectrum, or live screen ambilight
@@ -1801,8 +3046,159 @@ $apps = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninsta
         self._effect_thread.start()
         return {"ok": True, "state": dict(self._state), "sync": first_res}
 
+    def fix_conflict(self, action: str) -> dict[str, Any]:
+        """Resolve a detected RGB driver conflict requested explicitly by the user."""
+        act = (action or "").strip().lower()
+        if act == "fix_razer_wdl":
+            if os.name != "nt":
+                return {"ok": False, "message": "Yalnızca Windows'ta desteklenir."}
+            import winreg
+
+            updated = 0
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Lighting\Devices") as devs_key:
+                    num_sub = winreg.QueryInfoKey(devs_key)[0]
+                    sub_names = [winreg.EnumKey(devs_key, i) for i in range(num_sub)]
+                for sub_name in sub_names:
+                    if "VID_1532" not in sub_name.upper():
+                        continue
+                    dev_path = rf"Software\Microsoft\Lighting\Devices\{sub_name}"
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, dev_path, 0, winreg.KEY_SET_VALUE) as dk:
+                            winreg.SetValueEx(dk, "AmbientLightingEnabled", 0, winreg.REG_DWORD, 0)
+                        try:
+                            with winreg.OpenKey(
+                                winreg.HKEY_CURRENT_USER,
+                                rf"{dev_path}\Providers",
+                                0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE,
+                            ) as pk:
+                                first, _ = winreg.QueryValueEx(pk, "1")
+                                if str(first).strip().lower() == "windowslighting":
+                                    n_vals = winreg.QueryInfoKey(pk)[1]
+                                    for vi in range(n_vals):
+                                        vname, vdata, _ = winreg.EnumValue(pk, vi)
+                                        if "razer" in str(vdata).lower() and vname != "1":
+                                            winreg.SetValueEx(pk, "1", 0, winreg.REG_SZ, str(vdata))
+                                            winreg.SetValueEx(pk, vname, 0, winreg.REG_SZ, str(first))
+                                            break
+                        except OSError:
+                            pass
+                        updated += 1
+                    except OSError:
+                        continue
+            except OSError as exc:
+                return {"ok": False, "message": f"Kayıt defteri güncellenemedi: {exc}"}
+            self._scan_cache["ts"] = 0.0
+            if updated == 0:
+                return {"ok": False, "message": "Dinamik Aydınlatma altında Razer cihazı bulunamadı."}
+            return {"ok": True, "message": f"{updated} Razer cihazı için Windows Dinamik Aydınlatma önceliği kapatıldı."}
+
+        if act == "close_icue":
+            if os.name != "nt":
+                return {"ok": False, "message": "Yalnızca Windows'ta desteklenir."}
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "iCUE.exe"],
+                    capture_output=True,
+                    timeout=5.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as exc:
+                return {"ok": False, "message": f"iCUE kapatılamadı: {exc}"}
+            self._scan_cache["ts"] = 0.0
+            return {"ok": True, "message": "Corsair iCUE kapatıldı. RAM rengini tekrar uygulayabilirsiniz."}
+
+        if act == "start_msi_ledkeeper":
+            exe = self._msi_lk.find_ledkeeper_exe()
+            if exe is None:
+                return {"ok": False, "message": "LEDKeeper2.exe bulunamadı (MSI Center / Mystic Light kurulu değil)."}
+            if not self._msi_lk.is_ledkeeper_running():
+                try:
+                    subprocess.Popen(
+                        [str(exe)],
+                        cwd=str(exe.parent),
+                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                    )
+                    for _ in range(15):
+                        time.sleep(0.2)
+                        if self._msi_lk.is_ledkeeper_running():
+                            break
+                except Exception as exc:
+                    return {"ok": False, "message": f"LEDKeeper2 başlatılamadı: {exc}"}
+            running = self._msi_lk.is_ledkeeper_running()
+            self._msi_lk.set_ledkeeper_running(running)
+            self._scan_cache["ts"] = 0.0
+            return {
+                "ok": running,
+                "message": "MSI Mystic Light (LEDKeeper2) başlatıldı." if running else "LEDKeeper2 başlatılamadı.",
+            }
+
+        if act == "stop_msi_mystic_light":
+            if os.name != "nt":
+                return {"ok": False, "message": "Yalnızca Windows'ta desteklenir."}
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            denied = False
+            try:
+                for svc in ("Mystic_Light_Service", "LightKeeperService"):
+                    res = subprocess.run(
+                        ["sc.exe", "stop", svc],
+                        capture_output=True,
+                        timeout=8.0,
+                        creationflags=no_window,
+                    )
+                    # 5 = ERROR_ACCESS_DENIED (panel not elevated)
+                    if res.returncode == 5:
+                        denied = True
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "LEDKeeper2.exe"],
+                    capture_output=True,
+                    timeout=5.0,
+                    creationflags=no_window,
+                )
+            except Exception as exc:
+                return {"ok": False, "message": f"MSI Mystic Light durdurulamadı: {exc}"}
+            self._msi_lk.set_ledkeeper_running(False)
+            self._msi_lk.close()
+            self._scan_cache["ts"] = 0.0
+            if denied:
+                return {
+                    "ok": False,
+                    "message": (
+                        "Mystic Light servisi için yönetici izni gerekli. Paneli 'Start-Panel-Admin.bat' ile "
+                        "yönetici olarak başlatıp tekrar deneyin veya MSI Center'ı kapatın."
+                    ),
+                }
+            return {
+                "ok": True,
+                "message": "MSI Mystic Light durduruldu. Rengi tekrar uygulayın; anakart, fanlar ve ekran kartı eşitlenecek.",
+            }
+
+        if act == "close_razer_synapse":
+            if os.name != "nt":
+                return {"ok": False, "message": "Yalnızca Windows'ta desteklenir."}
+            try:
+                for img in ("RazerAppEngine.exe", "razerwdl.exe"):
+                    subprocess.run(
+                        ["taskkill", "/F", "/IM", img],
+                        capture_output=True,
+                        timeout=5.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+            except Exception as exc:
+                return {"ok": False, "message": f"Razer Synapse kapatılamadı: {exc}"}
+            self._scan_cache["ts"] = 0.0
+            return {
+                "ok": True,
+                "message": "Razer Synapse kapatıldı. Mouse rengi OpenRGB / Doğrudan HID ile eşitlenecek.",
+            }
+
+        raise ValueError(f"Bilinmeyen çakışma çözümü: {act}")
+
     def shutdown(self) -> None:
         self._stop_effect_loop()
         self._chroma.close_session()
         self._steelseries.close()
         self._logitech.close()
+        self._msi_lk.close()

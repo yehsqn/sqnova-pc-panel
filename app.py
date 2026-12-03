@@ -349,6 +349,10 @@ class PeripheralDriverLaunchRequest(BaseModel):
     exe_path: str = Field(..., min_length=1, max_length=500)
 
 
+class PeripheralConflictFixRequest(BaseModel):
+    action: str = Field(..., min_length=1, max_length=40)
+
+
 class PhoneAppLaunchRequest(BaseModel):
     kind: str = Field("query", max_length=24)
     target: str = Field("", max_length=500)
@@ -1664,6 +1668,15 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     async def api_peripherals_driver_launch(payload: PeripheralDriverLaunchRequest) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(peripheral_hub.launch_driver_exe, payload.exe_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/peripherals/fix-conflict", dependencies=[Depends(require_control_unlocked)])
+    async def api_peripherals_fix_conflict(payload: PeripheralConflictFixRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(peripheral_hub.fix_conflict, payload.action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:

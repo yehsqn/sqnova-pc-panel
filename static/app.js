@@ -3582,6 +3582,9 @@
     if (rgbStudio.target === "all" || rgbStudio.target === "mouse") {
       root.style.setProperty("--rgb-ms-preview", activeColor);
     }
+    if (rgbStudio.target === "all" || rgbStudio.target === "case") {
+      root.style.setProperty("--rgb-case-preview", activeColor);
+    }
     if ($("rgb-hex-readout")) {
       $("rgb-hex-readout").textContent = String(displayHex || rgbStudio.color_hex).toUpperCase();
     }
@@ -3642,10 +3645,19 @@
         activeEngines.push(`Razer Chroma (${(sync.razer_chroma.endpoints || []).join("+")})`);
       }
       if (sync.openrgb && sync.openrgb.ok && sync.openrgb.count > 0) {
-        activeEngines.push(`OpenRGB (${sync.openrgb.count} cihaz)`);
+        const orgbDevs = Array.isArray(sync.openrgb.devices) ? sync.openrgb.devices.filter(Boolean) : [];
+        const uniqueDevs = [...new Set(orgbDevs)];
+        const label = uniqueDevs.length && uniqueDevs.length <= 3
+          ? uniqueDevs.join(" + ")
+          : `${sync.openrgb.count} cihaz`;
+        activeEngines.push(`OpenRGB (${label})`);
       }
       if (sync.steelseries && sync.steelseries.ok) activeEngines.push("SteelSeries GG");
       if (sync.logitech && sync.logitech.ok) activeEngines.push("Logitech G HUB");
+      if (sync.msi_gpu_i2c && sync.msi_gpu_i2c.ok) {
+        activeEngines.push(`MSI GPU I2C (${(sync.msi_gpu_i2c.devices || []).join(" + ")})`);
+      }
+      if (sync.msi_lightkeeper && sync.msi_lightkeeper.ok) activeEngines.push("MSI Mystic Light (GPU)");
       const changed = sync.changed ?? activeEngines.length > 0;
       const hints = Array.isArray(sync.hints) ? sync.hints : [];
       const badge = $("rgb-sync-badge");
@@ -3674,9 +3686,66 @@
   function renderPeripheralsData(data) {
     if (!data) return;
     const devs = data.devices || [];
+
+    const conflictsBox = $("periph-conflicts-box");
+    if (conflictsBox) {
+      const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
+      conflictsBox.innerHTML = "";
+      conflictsBox.classList.toggle("hidden", conflicts.length === 0);
+      conflicts.forEach((c) => {
+        const row = document.createElement("div");
+        row.className = `nx-conflict-row ${c.severity === "info" ? "info" : "warn"}`;
+        const meta = document.createElement("div");
+        meta.className = "nx-conflict-meta";
+        meta.innerHTML = `
+          <div class="nx-conflict-title">${escapeHtml(c.title || "Sürücü Çakışması")}</div>
+          <div class="nx-conflict-desc">${escapeHtml(c.description || "")}</div>
+        `;
+        row.appendChild(meta);
+        if (c.action) {
+          const btn = document.createElement("button");
+          btn.className = "btn btn-sm btn-primary";
+          btn.type = "button";
+          btn.textContent = c.button_label || "Düzelt";
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              const res = await api("/api/peripherals/fix-conflict", {
+                method: "POST",
+                body: JSON.stringify({ action: c.action }),
+              });
+              toast(res.message || "Çakışma düzeltildi", !res.ok);
+              await loadPeripherals(true);
+              if (res.ok) {
+                setTimeout(() => pushRgbSyncNow(true), 250);
+              }
+            } catch (err) {
+              toast(err.message || "İşlem başarısız", true);
+            } finally {
+              btn.disabled = false;
+            }
+          });
+          row.appendChild(btn);
+        }
+        conflictsBox.appendChild(row);
+      });
+    }
+
+    const catMap = {
+      keyboard: "KLAVYE",
+      mouse: "MOUSE",
+      headset: "KULAKLIK",
+      mousepad: "MOUSEPAD",
+      motherboard: "KASA & ANAKART",
+      ram: "RAM",
+      gpu: "EKRAN KARTI",
+      cooler: "SOĞUTUCU",
+      led_strip: "LED ŞERİT",
+      case: "KASA",
+    };
+
     const devBox = $("periph-devices-list");
     if (devBox) {
-      // Backend hint shown above the list (e.g. "open OpenRGB as admin for GPU/RAM").
       let noteEl = $("periph-note");
       if (!noteEl) {
         noteEl = document.createElement("div");
@@ -3688,24 +3757,21 @@
       noteEl.classList.toggle("hidden", !data.note);
       devBox.innerHTML = "";
       if (!devs.length) {
-        devBox.innerHTML = `<div class="muted small">Takılı USB/HID oyuncu ekipmanı bulunamadı.</div>`;
+        devBox.innerHTML = `<div class="muted small">Takılı RGB donanım bulunamadı.</div>`;
       } else {
         devs.forEach((d) => {
-          // Non-USB devices from OpenRGB (GPU, RAM, motherboard) arrive as category "hid"
-          // with a descriptive brand such as "Ekran Kartı"; show that instead of "EKİPMAN".
           const catLabel =
-            d.category === "keyboard" ? "KLAVYE"
-            : d.category === "mouse" ? "MOUSE"
-            : d.vid ? "EKİPMAN"
-            : String(d.brand || "EKİPMAN").toLocaleUpperCase("tr-TR");
+            catMap[d.category] ||
+            (d.vid ? "EKİPMAN" : String(d.brand || "EKİPMAN").toLocaleUpperCase("tr-TR"));
           const subParts = [d.brand, d.id].filter((x) => x && String(x).trim() && x !== d.model);
+          const okCtrl = ["direct_hid", "openrgb", "razer_chroma", "msi_lightkeeper", "msi_gpu_i2c", "steelseries", "logitech"].includes(d.control);
           const row = document.createElement("div");
           row.className = "nx-dev-item";
           row.innerHTML = `
             <div class="nx-dev-meta">
               <div class="nx-dev-title">${escapeHtml(d.model)}</div>
               ${subParts.length ? `<div class="nx-dev-sub">${subParts.map((x) => escapeHtml(String(x))).join(" • ")}</div>` : ""}
-              ${d.control_note ? `<div class="nx-dev-sub" style="color:${d.control === "direct_hid" || d.control === "openrgb" || d.control === "razer_chroma" ? "var(--ok, #00f5a0)" : "var(--warn, #fbbf24)"}">${escapeHtml(d.control_note)}</div>` : ""}
+              ${d.control_note ? `<div class="nx-dev-sub" style="color:${okCtrl ? "var(--ok, #00f5a0)" : "var(--warn, #fbbf24)"}">${escapeHtml(d.control_note)}</div>` : ""}
             </div>
             <span class="badge nx-dev-badge">${escapeHtml(catLabel)}</span>
           `;
@@ -3714,10 +3780,64 @@
       }
     }
 
-    const firstKb = devs.find((d) => d.category === "keyboard");
-    const firstMs = devs.find((d) => d.category === "mouse");
-    if ($("viz-kb-label")) $("viz-kb-label").textContent = firstKb ? firstKb.model : "Klavye Algılanmadı";
-    if ($("viz-ms-label")) $("viz-ms-label").textContent = firstMs ? firstMs.model : "Mouse Algılanmadı";
+    const kbDevs = devs.filter((d) => d.category === "keyboard");
+    const msDevs = devs.filter((d) => d.category === "mouse");
+    const hsDevs = devs.filter((d) => d.category === "headset");
+    const mpDevs = devs.filter((d) => d.category === "mousepad");
+    const fanMbDevs = devs.filter((d) => d.category === "motherboard" || d.category === "case");
+    const ramDevs = devs.filter((d) => d.category === "ram");
+    const gpuDevs = devs.filter((d) => d.category === "gpu");
+    const coolerDevs = devs.filter((d) => d.category === "cooler");
+    const stripDevs = devs.filter((d) => d.category === "led_strip");
+
+    const toggleVizSlot = (slotId, labelId, items) => {
+      const slot = $(slotId);
+      const lbl = $(labelId);
+      if (!slot) return;
+      slot.classList.toggle("hidden", items.length === 0);
+      if (lbl && items.length > 0) {
+        const counts = new Map();
+        items.forEach((d) => {
+          const name = String(d.model || "").trim();
+          if (name) counts.set(name, (counts.get(name) || 0) + 1);
+        });
+        lbl.textContent = Array.from(counts.entries())
+          .map(([name, cnt]) => (cnt > 1 ? `${name} (×${cnt})` : name))
+          .join(" + ");
+      }
+    };
+
+    toggleVizSlot("viz-slot-keyboard", "viz-kb-label", kbDevs);
+    toggleVizSlot("viz-slot-mouse", "viz-ms-label", msDevs);
+    toggleVizSlot("viz-slot-headset", "viz-headset-label", hsDevs);
+    toggleVizSlot("viz-slot-mousepad", "viz-mousepad-label", mpDevs);
+    toggleVizSlot("viz-slot-fans", "viz-fans-label", fanMbDevs);
+    toggleVizSlot("viz-slot-ram", "viz-ram-label", ramDevs);
+    toggleVizSlot("viz-slot-gpu", "viz-gpu-label", gpuDevs);
+    toggleVizSlot("viz-slot-cooler", "viz-cooler-label", coolerDevs);
+    toggleVizSlot("viz-slot-strip", "viz-strip-label", stripDevs);
+
+    const hasCase = fanMbDevs.length + ramDevs.length + gpuDevs.length + coolerDevs.length + stripDevs.length > 0;
+    const hasPeriph = kbDevs.length + msDevs.length + hsDevs.length + mpDevs.length > 0;
+    if ($("viz-case-card")) $("viz-case-card").classList.toggle("hidden", !hasCase);
+    if ($("viz-periph-row")) $("viz-periph-row").classList.toggle("hidden", !hasPeriph);
+    if ($("viz-empty-hint")) $("viz-empty-hint").classList.toggle("hidden", devs.length > 0);
+
+    // Target buttons: hide undetected groups
+    const kbBtn = document.querySelector('[data-rgb-target="keyboard"]');
+    const msBtn = document.querySelector('[data-rgb-target="mouse"]');
+    const caseBtn = document.querySelector('[data-rgb-target="case"]');
+    if (kbBtn) kbBtn.classList.toggle("hidden", kbDevs.length === 0);
+    if (msBtn) msBtn.classList.toggle("hidden", msDevs.length === 0);
+    if (caseBtn) caseBtn.classList.toggle("hidden", !hasCase);
+    if (
+      (rgbStudio.target === "keyboard" && kbDevs.length === 0) ||
+      (rgbStudio.target === "mouse" && msDevs.length === 0) ||
+      (rgbStudio.target === "case" && !hasCase)
+    ) {
+      rgbStudio.target = "all";
+      syncRgbControlsUi();
+    }
 
     // Ecosystem SDK bridges
     const bridgesBox = $("periph-bridges-list");

@@ -1976,3 +1976,463 @@ def test_phone_apps_hub_and_direct_hid_rgb(test_env, monkeypatch: pytest.MonkeyP
     assert rgb.json()["sync"]["changed"] is True
     assert rgb.json()["sync"]["direct_hid"]["count"] == 2
 
+
+def test_gamepower_sense_tkl_packets_and_backend_dedup(monkeypatch: pytest.MonkeyPatch):
+    import json
+    import modules.peripherals as per
+
+    # 1) 2.4G packet layout (33 bytes, checksum, static/off/spectrum, no double-dimming)
+    pkt_static = per.DirectUsbHidRgbClient._build_gamepower_24g_packet(10, 200, 30, brightness=40, off=False, mode="static")
+    assert len(pkt_static) == 33
+    assert pkt_static[0:5] == bytes([0x00, 0x05, 0x10, 0x00, 0x01])
+    assert pkt_static[5:8] == bytes([10, 200, 30])
+    assert pkt_static[12] == 0 and pkt_static[13] == 5 and pkt_static[14] == 3
+    assert pkt_static[18:20] == bytes([0xAA, 0x55])
+    assert pkt_static[32] == (sum(pkt_static[:32]) & 0xFF)
+
+    pkt_off = per.DirectUsbHidRgbClient._build_gamepower_24g_packet(255, 255, 255, brightness=100, off=True, mode="static")
+    assert pkt_off[4] == 0 and pkt_off[18:20] == bytes([0xAA, 0x55])
+    assert pkt_off[32] == (sum(pkt_off[:32]) & 0xFF)
+
+    pkt_spec = per.DirectUsbHidRgbClient._build_gamepower_24g_packet(0, 0, 0, brightness=80, off=False, mode="spectrum")
+    assert pkt_spec[4] == 8 and pkt_spec[12] == 1 and pkt_spec[13] == 4
+    assert pkt_spec[32] == (sum(pkt_spec[:32]) & 0xFF)
+
+    # 2) Backend deduplication: Chroma owning 1532 + Direct HID owning 05AC:024F => OpenRGB skips both
+    hub = per.PeripheralHub()
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(per, "_is_windows_lighting_blocking_razer", lambda: False)
+    monkeypatch.setattr(per, "_is_razer_chroma_apps_enabled", lambda: True)
+    monkeypatch.setattr(hub._chroma, "apply_color", lambda *a, **kw: {"ok": True, "endpoints": ["mouse"]})
+    monkeypatch.setattr(
+        hub._direct_hid,
+        "apply_color",
+        lambda *a, **kw: (
+            seen.update({"hid_skip": kw.get("skip_vids")})
+            or {"ok": True, "count": 1, "devices": ["GamePower Sense TKL"], "vid_pids": ["05AC:024F"]}
+        ),
+    )
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "apply_color",
+        lambda *a, **kw: (
+            seen.update({"orgb_skip_vp": kw.get("skip_vid_pids"), "orgb_skip_v": kw.get("skip_vids")})
+            or {"ok": True, "count": 1, "devices": ["Corsair Vengeance RGB DDR5"]}
+        ),
+    )
+    monkeypatch.setattr(hub._steelseries, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._logitech, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(per, "_apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    try:
+        res = hub.apply_sync("#00f5a0", mode="static", brightness=100, target="all")
+        assert res["sync"]["changed"] is True
+        assert seen["hid_skip"] == {"1532"}
+        assert seen["orgb_skip_vp"] == {"05AC:024F"}
+        assert seen["orgb_skip_v"] == {"1532"}
+    finally:
+        hub.shutdown()
+
+    # 3) Scan classification: GamePower 2.4G keyboard, Razer Cobra Pro mouse, 0-LED OpenRGB pending
+    fake_pnp = {
+        "pnp": [
+            {"Class": "Keyboard", "FriendlyName": "HID Keyboard Device", "InstanceId": r"HID\VID_1532&PID_00B0&MI_01\1"},
+            {"Class": "Mouse", "FriendlyName": "Razer Cobra Pro", "InstanceId": r"HID\VID_1532&PID_00B0&MI_00\2"},
+            {"Class": "Mouse", "FriendlyName": "HID uyumlu fare", "InstanceId": r"HID\VID_05AC&PID_024F&MI_01\3"},
+            {"Class": "Keyboard", "FriendlyName": "HID Klavye Aygıtı", "InstanceId": r"HID\VID_05AC&PID_024F&MI_00\4"},
+        ],
+        "apps": [],
+        "icue": True,
+    }
+
+    class FakeProc:
+        stdout = json.dumps(fake_pnp).encode("utf-8")
+
+    monkeypatch.setattr(per.os, "name", "nt")
+    monkeypatch.setattr(per.subprocess, "run", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(
+        hub._direct_hid,
+        "supported_vid_pids",
+        lambda: {"05AC:024F": "gamepower_24g_hid", "1532:00B0": "razer_hid"},
+    )
+    monkeypatch.setattr(hub._chroma, "is_listening", lambda: True)
+    monkeypatch.setattr(hub._chroma, "synapse_running", lambda: True)
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "list_controllers",
+        lambda: [
+            {"type": 5, "name": "Keychron Gaming Keyboard 1", "leds": 84, "vid_pid": "05AC:024F"},
+            {"type": 0, "name": "MSI MYSTIC LIGHT", "leds": 0, "vid_pid": "0DB0:0076"},
+            {"type": 1, "name": "Corsair Vengeance RGB DDR5", "leds": 10, "vid_pid": ""},
+        ],
+    )
+    monkeypatch.setattr(hub._steelseries, "is_installed", lambda: False)
+    monkeypatch.setattr(hub._logitech, "is_installed", lambda: False)
+    monkeypatch.setattr(per, "_has_msi_gpu", lambda: False)
+
+    scan = hub.scan(force=True)
+    by_id = {d["id"]: d for d in scan["devices"]}
+    assert by_id["05AC:024F"]["model"] == "GamePower Sense TKL"
+    assert by_id["05AC:024F"]["category"] == "keyboard"
+    assert by_id["05AC:024F"]["control"] == "direct_hid"
+    assert by_id["1532:00B0"]["model"] == "Razer Cobra Pro (Kablosuz)"
+    assert by_id["1532:00B0"]["category"] == "mouse"
+    assert by_id["1532:00B0"]["control"] == "razer_chroma"
+    assert by_id["0DB0:0076"]["control"] == "pending"
+    assert "iCUE" in scan["note"]
+
+
+def test_openrgb_resize_zero_led_zone_custom_mode_and_wdl_razer_routing(monkeypatch: pytest.MonkeyPatch):
+    import socket
+    import struct
+    import threading
+    import modules.peripherals as per
+
+    def _s(txt: str) -> bytes:
+        raw = txt.encode() + b"\x00"
+        return struct.pack("<H", len(raw)) + raw
+
+    def _build_ctrl(dev_type: int, name: str, vid_pid: str, zones: list[tuple[str, int, int, int]], leds: int, modes: list[tuple[str, int]], active_mode: int) -> bytes:
+        body = struct.pack("<i", dev_type) + _s(name) + _s("desc") + _s("1.0") + _s("SN") + _s(f"HID: hid#{vid_pid}")
+        body += struct.pack("<H", len(modes)) + struct.pack("<i", active_mode)
+        for mname, cmode in modes:
+            body += _s(mname) + struct.pack("<9I", 0, 0x20, 0, 0, 0, 0, 0, 0, cmode) + struct.pack("<H", 0)
+        body += struct.pack("<H", len(zones))
+        for zname, zmin, zmax, zcnt in zones:
+            body += _s(zname) + struct.pack("<4I", 1, zmin, zmax, zcnt) + struct.pack("<H", 0)
+        body += struct.pack("<H", leds) + b"".join(_s(f"L{i}") + struct.pack("<I", i) for i in range(leds))
+        body += struct.pack("<H", leds) + struct.pack(f"<{leds}I", *([0] * leds))
+        return struct.pack("<I", len(body) + 4) + body
+
+    state = {"z_sizes": [0, 0]}
+    pkts_seen: list[tuple[int, int, bytes]] = []
+
+    def _msi_data() -> bytes:
+        total = sum(state["z_sizes"])
+        zones = [("JARGB 1", 0, 240, state["z_sizes"][0]), ("JARGB 2", 0, 240, state["z_sizes"][1])]
+        return _build_ctrl(0, "MSI MYSTIC LIGHT", "vid_0db0&pid_0076", zones, total, [("Direct", 1)], 0)
+
+    def _ram_data() -> bytes:
+        return _build_ctrl(1, "Corsair Vengeance RGB DDR5", "", [("DRAM", 10, 10, 10)], 10, [("Direct", 1), ("Custom", 1)], 0)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            while True:
+                hdr = conn.recv(16)
+                if len(hdr) < 16:
+                    break
+                _, dev_idx, pkt_id, length = struct.unpack("<4sIII", hdr)
+                payload = conn.recv(length) if length else b""
+                pkts_seen.append((dev_idx, pkt_id, payload))
+                if pkt_id == per._ORGB_REQ_CONTROLLER_COUNT:
+                    conn.sendall(struct.pack("<4sIII", b"ORGB", 0, 0, 4) + struct.pack("<I", 2))
+                elif pkt_id == per._ORGB_REQ_CONTROLLER_DATA:
+                    cdata = _msi_data() if dev_idx == 0 else _ram_data()
+                    conn.sendall(struct.pack("<4sIII", b"ORGB", dev_idx, 1, len(cdata)) + cdata)
+                elif pkt_id == per._ORGB_RESIZE_ZONE and dev_idx == 0:
+                    zidx, new_sz = struct.unpack("<ii", payload)
+                    state["z_sizes"][zidx] = new_sz
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    try:
+        cli = per.OpenRGBMiniClient(port=port)
+        res = cli.apply_color(0, 245, 160, target="all", prefer_persistent_mode=True)
+        assert res == {"ok": True, "count": 2, "devices": ["MSI MYSTIC LIGHT", "Corsair Vengeance RGB DDR5"]}
+        assert state["z_sizes"] == [60, 60]
+        assert any(dev == 0 and pid == per._ORGB_RESIZE_ZONE for dev, pid, _ in pkts_seen)
+        assert any(dev == 0 and pid == per._ORGB_UPDATE_LEDS and struct.unpack_from("<H", pl, 4)[0] == 120 for dev, pid, pl in pkts_seen)
+        assert any(dev == 1 and pid == per._ORGB_UPDATE_MODE for dev, pid, _ in pkts_seen)
+    finally:
+        srv.close()
+        t.join(timeout=2)
+
+    # WDL blocking Razer: Chroma ok=True must NOT suppress 1532 from OpenRGB when OpenRGB is available
+    hub = per.PeripheralHub()
+    calls: dict[str, object] = {}
+    monkeypatch.setattr(per, "_is_windows_lighting_blocking_razer", lambda: True)
+    monkeypatch.setattr(hub._chroma, "apply_color", lambda *a, **kw: {"ok": True, "endpoints": ["mouse"]})
+    monkeypatch.setattr(
+        hub._direct_hid,
+        "apply_color",
+        lambda *a, **kw: calls.update({"hid_skip": kw.get("skip_vids")}) or {"ok": False, "count": 0, "devices": [], "vid_pids": []},
+    )
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "apply_color",
+        lambda *a, **kw: calls.update({"orgb_skip": kw.get("skip_vids")}) or {"ok": True, "count": 1, "devices": ["Razer Cobra Pro"]},
+    )
+    monkeypatch.setattr(hub._steelseries, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._logitech, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(per, "_apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    out = hub._push_single_rgb(0, 245, 160, 100, "mouse")
+    assert out["razer_chroma"].get("blocked_by_windows_lighting") is True
+    assert calls["hid_skip"] == {"1532"}
+    assert calls["orgb_skip"] == set()
+
+    # And when OpenRGB is NOT available, Direct HID receives 1532 (not skipped)
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: False)
+    hub._push_single_rgb(0, 245, 160, 100, "mouse")
+    assert calls["hid_skip"] == set()
+
+
+def test_msi_800_packet_layout():
+    from modules.peripherals import DirectUsbHidRgbClient
+
+    pkt = DirectUsbHidRgbClient._build_msi_800_packet(0, 245, 160, brightness=100, off=False, mode="static", store=True)
+    assert len(pkt) == 290
+    assert pkt[0] == 0x50
+    assert pkt[289] == 1
+    for area in range(18):
+        off = 1 + area * 16
+        assert pkt[off] == 2  # Steady
+        assert bytes(pkt[off + 1 : off + 4]) == bytes([0, 245, 160])
+        assert bytes(pkt[off + 4 : off + 13]) == bytes([0, 245, 160] * 3)
+        assert pkt[off + 13] == 0
+        assert pkt[off + 14] == 0xB5  # SelectAll=1, ColorSelection=1 (User), Brightness=5, Speed=1
+        assert pkt[off + 15] == 100
+
+    wave = DirectUsbHidRgbClient._build_msi_800_packet(0, 0, 0, brightness=60, off=False, mode="spectrum", store=False)
+    assert wave[1] == 1
+    assert wave[15] == 0x8D
+    assert wave[289] == 0
+
+    turned_off = DirectUsbHidRgbClient._build_msi_800_packet(255, 255, 255, brightness=0, off=True, store=False)
+    assert turned_off[1] == 0
+    assert turned_off[15] == 0xA1
+    assert bytes(turned_off[2:5]) == b"\x00\x00\x00"
+
+    # Gen2 302-byte report (0x90..0x93)
+    empty_g2 = bytes([0x90] + [0xFF] * 301)
+    assert DirectUsbHidRgbClient._build_msi_800_gen2_packet(empty_g2, 0, 245, 160) is None
+
+    cur = bytearray([0x91] + [0xFF] * 301)
+    # Strip 0: fid=0x3C000000, mode=1, LED_Num=8
+    cur[1:5] = b"\x00\x00\x00\x3c"
+    cur[5] = 1
+    cur[20] = 8
+    g2 = DirectUsbHidRgbClient._build_msi_800_gen2_packet(bytes(cur), 0, 245, 160, brightness=100, store=True)
+    assert g2 is not None and len(g2) == 302
+    assert g2[1:5] == b"\x00\x00\x00\x3c"
+    assert g2[5] == 2  # Steady
+    assert g2[6:18] == bytes([0, 245, 160] * 4)
+    assert g2[18] == 0
+    assert g2[19] == 0xB5
+    assert g2[20] == 8  # LED_Num preserved
+    assert g2[21:25] == b"\xff\xff\xff\xff"  # unused strip untouched
+    assert g2[301] == 1
+
+
+def test_peripheral_scan_case_categories_gpu_and_conflicts(monkeypatch):
+    import json
+    import modules.peripherals as per
+
+    hub = per.PeripheralHub()
+    fake_ps = json.dumps(
+        {
+            "pnp": [
+                {"Class": "HIDClass", "FriendlyName": "HID uyumlu aygıt", "InstanceId": r"HID\VID_0DB0&PID_0076\1"},
+                {"Class": "Mouse", "FriendlyName": "Razer Cobra Pro", "InstanceId": r"HID\VID_1532&PID_00AF\2"},
+            ],
+            "gpus": [
+                {"FriendlyName": "AMD Radeon(TM) Graphics", "InstanceId": r"PCI\VEN_1002&DEV_164E&SUBSYS_7E811462&REV_C3\1"},
+                {"FriendlyName": "NVIDIA GeForce RTX 5060 Ti", "InstanceId": r"PCI\VEN_10DE&DEV_2D04&SUBSYS_53611462&REV_A1\1"},
+            ],
+            "apps": [],
+            "icue": True,
+            "ledkeeper": False,
+        }
+    ).encode("utf-8")
+
+    class _Proc:
+        stdout = fake_ps
+
+    monkeypatch.setattr(per.subprocess, "run", lambda *a, **kw: _Proc())
+    monkeypatch.setattr(per, "_is_windows_lighting_blocking_razer", lambda: True)
+    monkeypatch.setattr(hub._direct_hid, "supported_vid_pids", lambda: {"0DB0:0076": "msi_800_hid"})
+    monkeypatch.setattr(hub._chroma, "is_listening", lambda: True)
+    monkeypatch.setattr(hub._chroma, "synapse_running", lambda: True)
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "list_controllers",
+        lambda: [{"type": 1, "name": "Corsair Vengeance RGB DDR5", "leds": 20, "vid_pid": ""}],
+    )
+    monkeypatch.setattr(hub._msi_lk, "is_available", lambda: True)
+    monkeypatch.setattr(hub._msi_lk, "find_ledkeeper_exe", lambda: Path(r"C:\Program Files (x86)\MSI\LEDKeeper2.exe"))
+    monkeypatch.setattr(hub._msi_gpu, "detect_gpu", lambda force=False: None)
+    monkeypatch.setattr(per, "_is_razer_chroma_apps_enabled", lambda: True)
+
+    res = hub.scan(force=True)
+    by_cat = {d["category"]: d for d in res["devices"]}
+    assert by_cat["motherboard"]["control"] == "direct_hid"
+    assert by_cat["ram"]["model"] == "Corsair Vengeance RGB DDR5"
+    assert by_cat["gpu"]["model"] == "NVIDIA GeForce RTX 5060 Ti"
+    assert not any("Radeon(TM) Graphics" in d["model"] for d in res["devices"])
+    assert by_cat["gpu"]["control"] == "pending"
+
+    conflict_ids = {c["id"] for c in res["conflicts"]}
+    assert {"razer_wdl", "corsair_icue", "msi_ledkeeper"}.issubset(conflict_ids)
+    assert "msi_mystic_light_override" not in conflict_ids
+
+
+def test_msi_mystic_light_override_conflict_and_lightkeeper_skip(monkeypatch):
+    import json
+    import modules.peripherals as per
+
+    hub = per.PeripheralHub()
+    fake_ps = json.dumps(
+        {
+            "pnp": [{"Class": "HIDClass", "FriendlyName": "HID", "InstanceId": r"HID\VID_0DB0&PID_0076\1"}],
+            "gpus": [],
+            "apps": [],
+            "icue": False,
+            "ledkeeper": True,
+            "msiml": True,
+        }
+    ).encode("utf-8")
+
+    class _Proc:
+        stdout = fake_ps
+        returncode = 0
+
+    monkeypatch.setattr(per.subprocess, "run", lambda *a, **kw: _Proc())
+    monkeypatch.setattr(hub._direct_hid, "supported_vid_pids", lambda: {"0DB0:0076": "msi_800_hid"})
+    monkeypatch.setattr(hub._chroma, "is_listening", lambda: False)
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: False)
+    monkeypatch.setattr(hub._msi_lk, "is_available", lambda: True)
+    monkeypatch.setattr(hub._msi_lk, "find_ledkeeper_exe", lambda: None)
+    monkeypatch.setattr(hub._msi_gpu, "detect_gpu", lambda force=False: None)
+
+    res = hub.scan(force=True)
+    conflict = next(c for c in res["conflicts"] if c["id"] == "msi_mystic_light_override")
+    assert conflict["action"] == "stop_msi_mystic_light"
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(per.subprocess, "run", lambda args, **kw: calls.append(list(args)) or _Proc())
+    fixed = hub.fix_conflict("stop_msi_mystic_light")
+    assert fixed["ok"] is True
+    assert ["sc.exe", "stop", "Mystic_Light_Service"] in calls
+    assert ["taskkill", "/F", "/IM", "LEDKeeper2.exe"] in calls
+
+    # When board (HID) and GPU (I2C) are driven directly, LightKeeper must not be poked.
+    lk_calls: list[int] = []
+    monkeypatch.setattr(per, "_is_windows_lighting_blocking_razer", lambda: False)
+    monkeypatch.setattr(per, "_is_razer_chroma_apps_enabled", lambda: True)
+    monkeypatch.setattr(hub._chroma, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(
+        hub._direct_hid, "apply_color", lambda *a, **kw: {"ok": True, "count": 1, "devices": ["MSI"], "vid_pids": ["0DB0:0076"]}
+    )
+    monkeypatch.setattr(hub._steelseries, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._logitech, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": True, "devices": ["RTX"]})
+    monkeypatch.setattr(hub._msi_lk, "apply_color", lambda *a, **kw: lk_calls.append(1) or {"ok": True})
+    out = hub._push_single_rgb(255, 255, 255, 100, "case", write_registry=False)
+    assert lk_calls == []
+    assert out["msi_lightkeeper"]["skipped"] is True
+
+
+def test_api_peripherals_fix_conflict_and_case_target(test_env, monkeypatch):
+    app, client, cfg = test_env
+    client.post("/api/auth/login", json={"pin": cfg.pin})
+
+    # Invalid action -> 400 ValueError
+    bad = client.post("/api/peripherals/fix-conflict", json={"action": "unknown_fix"})
+    assert bad.status_code == 400
+
+    # Valid target='case' should be accepted cleanly without hitting live hardware
+    monkeypatch.setattr(app.state.peripheral_hub._chroma, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(app.state.peripheral_hub._direct_hid, "apply_color", lambda *a, **kw: {"ok": True, "count": 1, "devices": ["MSI MYSTIC LIGHT"], "vid_pids": ["0DB0:0076"]})
+    monkeypatch.setattr(app.state.peripheral_hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": True, "devices": ["NVIDIA GeForce RTX 5060 Ti"]})
+    monkeypatch.setattr(app.state.peripheral_hub._openrgb, "is_available", lambda: False)
+    monkeypatch.setattr("modules.peripherals._apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    rgb_res = client.post(
+        "/api/peripherals/rgb",
+        json={"color_hex": "#00f5a0", "mode": "static", "brightness": 100, "target": "case"},
+    )
+    assert rgb_res.status_code == 200
+    assert rgb_res.json()["state"]["target"] == "case"
+
+    # Valid conflict action dispatches cleanly
+    monkeypatch.setattr(app.state.peripheral_hub, "fix_conflict", lambda action: {"ok": True, "message": f"fixed:{action}"})
+    ok = client.post("/api/peripherals/fix-conflict", json={"action": "close_icue"})
+    assert ok.status_code == 200
+    assert ok.json() == {"ok": True, "message": "fixed:close_icue"}
+
+
+def test_razer_chroma_connect_disabled_routing_and_msi_gpu_i2c_scan(monkeypatch):
+    import json
+    import modules.peripherals as per
+
+    hub = per.PeripheralHub()
+    calls: dict[str, object] = {}
+    monkeypatch.setattr(per, "_is_windows_lighting_blocking_razer", lambda: False)
+    monkeypatch.setattr(per, "_is_razer_chroma_apps_enabled", lambda: False)
+    monkeypatch.setattr(hub._chroma, "apply_color", lambda *a, **kw: {"ok": True, "endpoints": ["mouse"]})
+    monkeypatch.setattr(
+        hub._direct_hid,
+        "apply_color",
+        lambda *a, **kw: calls.update({"hid_skip": kw.get("skip_vids")}) or {"ok": False, "count": 0, "devices": [], "vid_pids": []},
+    )
+    monkeypatch.setattr(hub._openrgb, "is_available", lambda: True)
+    monkeypatch.setattr(
+        hub._openrgb,
+        "apply_color",
+        lambda *a, **kw: calls.update({"orgb_skip": kw.get("skip_vids")}) or {"ok": True, "count": 1, "devices": ["Razer Cobra Pro"]},
+    )
+    monkeypatch.setattr(hub._steelseries, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._logitech, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_lk, "apply_color", lambda *a, **kw: {"ok": False, "skipped": True})
+    monkeypatch.setattr(hub._msi_gpu, "apply_color", lambda *a, **kw: {"ok": True, "devices": ["NVIDIA GeForce RTX 5060 Ti"]})
+    monkeypatch.setattr(per, "_apply_windows_dynamic_lighting", lambda *a, **kw: True)
+
+    out = hub._push_single_rgb(0, 245, 160, 100, "all")
+    assert out["razer_chroma"].get("chroma_connect_disabled") is True
+    assert calls["hid_skip"] == {"1532"}
+    assert calls["orgb_skip"] == set()
+    assert out["msi_gpu_i2c"] == {"ok": True, "devices": ["NVIDIA GeForce RTX 5060 Ti"]}
+
+    fake_ps = json.dumps(
+        {
+            "pnp": [{"Class": "Mouse", "FriendlyName": "Razer Cobra Pro", "InstanceId": r"HID\VID_1532&PID_00B0\1"}],
+            "gpus": [{"FriendlyName": "NVIDIA GeForce RTX 5060 Ti", "InstanceId": r"PCI\VEN_10DE&DEV_2D04&SUBSYS_53611462&REV_A1\1"}],
+            "apps": [],
+            "icue": False,
+            "ledkeeper": False,
+        }
+    ).encode("utf-8")
+
+    class _Proc:
+        stdout = fake_ps
+
+    monkeypatch.setattr(per.subprocess, "run", lambda *a, **kw: _Proc())
+    monkeypatch.setattr(hub._direct_hid, "supported_vid_pids", lambda: {"1532:00B0": "razer_hid"})
+    monkeypatch.setattr(hub._chroma, "is_listening", lambda: True)
+    monkeypatch.setattr(hub._chroma, "synapse_running", lambda: True)
+    monkeypatch.setattr(hub._openrgb, "list_controllers", lambda: [{"type": 6, "name": "Razer Cobra Pro", "leds": 11, "vid_pid": "1532:00B0"}])
+    monkeypatch.setattr(hub._msi_gpu, "detect_gpu", lambda force=False: {"name": "NVIDIA GeForce RTX 5060 Ti", "vid": "10DE", "pid": "2D04", "handle": 1})
+
+    sc = hub.scan(force=True)
+    by_cat = {d["category"]: d for d in sc["devices"]}
+    assert by_cat["mouse"]["control"] == "openrgb"
+    assert by_cat["gpu"]["control"] == "msi_gpu_i2c"
+    c_ids = {c["id"] for c in sc["conflicts"]}
+    assert "razer_chroma_disabled" in c_ids
+    assert "msi_ledkeeper" not in c_ids
+
+
+
