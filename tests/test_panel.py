@@ -921,7 +921,7 @@ def test_relay_server_http_ws_and_blocks_qr():
 
     from relay.server import create_relay_app
 
-    relay_app = create_relay_app("secret123")
+    relay_app = create_relay_app("secret123", database_url="sqlite:///:memory:")
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -955,7 +955,7 @@ def test_relay_server_http_ws_and_blocks_qr():
 
                 async with websockets.connect(f"{ws_base}/relay/agent?secret=secret123") as agent_ws:
                     hello = json.loads(await agent_ws.recv())
-                    assert hello == {"t": "hello", "pc_id": None}  # legacy single-PC secret
+                    assert hello == {"t": "hello", "pc_id": None, "owner": None}  # legacy single-PC secret
                     ping_on = await client.get(f"{base}/relay/ping")
                     assert ping_on.json()["pc_online"] is True
 
@@ -1349,7 +1349,7 @@ def test_relay_binary_ws_frame_forwarding():
 
     from relay.server import create_relay_app
 
-    relay_app = create_relay_app("binsec")
+    relay_app = create_relay_app("binsec", database_url="sqlite:///:memory:")
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -1893,7 +1893,7 @@ def test_shared_relay_keeps_multiple_pcs_apart():
     from relay.ids import derive_pc_id
     from relay.server import create_relay_app
 
-    relay_app = create_relay_app("")  # shared relay, no legacy secret
+    relay_app = create_relay_app("", database_url="sqlite:///:memory:")  # shared relay, no legacy secret
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -1929,8 +1929,8 @@ def test_shared_relay_keeps_multiple_pcs_apart():
 
                 async with websockets.connect(f"{ws_base}/relay/agent?secret={sec_home}") as home, \
                         websockets.connect(f"{ws_base}/relay/agent?secret={sec_work}") as work:
-                    assert json.loads(await home.recv()) == {"t": "hello", "pc_id": id_home}
-                    assert json.loads(await work.recv()) == {"t": "hello", "pc_id": id_work}
+                    assert json.loads(await home.recv()) == {"t": "hello", "pc_id": id_home, "owner": None}
+                    assert json.loads(await work.recv()) == {"t": "hello", "pc_id": id_work, "owner": None}
                     st = (await client.get(f"{base}/relay/status", params={"ids": f"{id_home},{id_work},{'0' * 20}"})).json()
                     assert st["online"] == {id_home: True, id_work: True, "0" * 20: False}
 

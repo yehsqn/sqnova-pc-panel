@@ -9,6 +9,7 @@ import io
 import json
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from auth import SESSION_COOKIE_NAME, AuthManager
+from auth import ACCOUNT_DEVICE_ID, SESSION_COOKIE_NAME, AuthManager
 from config import BASE_DIR, DEFAULT_RELAY_URL, PanelConfig, effective_relay, load_config, save_config
 from modules.alerts import send_screen_alert
 from modules.apps_commands import (
@@ -460,6 +461,62 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     app.state.peripheral_hub = peripheral_hub
     app.state.device_store = device_store
 
+    # ---- sqnova account link (shared relay) ----
+    auth.account_owner_id = config.account_owner_id
+    account_state: dict[str, Any] = {"code": None, "code_expires_at": 0.0, "error": None}
+    account_lock = threading.Lock()
+
+    def _set_account_owner(owner: dict[str, Any] | None) -> None:
+        new_id = str((owner or {}).get("id") or "")[:64]
+        new_email = str((owner or {}).get("email") or "")[:254]
+        with account_lock:
+            if new_id == config.account_owner_id and new_email == config.account_owner_email:
+                return
+            config.account_owner_id = new_id
+            config.account_owner_email = new_email
+            auth.account_owner_id = new_id
+            if new_id:
+                account_state.update(code=None, code_expires_at=0.0, error=None)
+        if not os.environ.get("PANEL_SKIP_SAVE"):
+            save_config(config)
+
+    def _on_account_event(event: dict[str, Any]) -> None:
+        kind = event.get("t")
+        if kind in ("hello", "linked"):
+            owner = event.get("owner")
+            _set_account_owner(owner if isinstance(owner, dict) else None)
+        elif kind == "unlinked":
+            _set_account_owner(None)
+        elif kind == "link_code":
+            with account_lock:
+                account_state.update(
+                    code=str(event.get("code") or "") or None,
+                    code_expires_at=time.time() + float(event.get("expires_in") or 600),
+                    error=None,
+                )
+        elif kind == "link_error":
+            with account_lock:
+                account_state.update(code=None, code_expires_at=0.0, error=str(event.get("error") or "Bağlantı hatası."))
+
+    tunnel.account_secret = auth.relay_auth_secret
+    tunnel.on_account_event = _on_account_event
+    app.state.account_state = account_state
+    app.state.on_account_event = _on_account_event
+
+    def _account_payload() -> dict[str, Any]:
+        tstate = tunnel.get_state()
+        with account_lock:
+            code_left = int(account_state["code_expires_at"] - time.time())
+            code = account_state["code"] if code_left > 0 else None
+            return {
+                "linked": bool(config.account_owner_id),
+                "email": config.account_owner_email or None,
+                "code": code,
+                "code_expires_in": max(0, code_left) if code else 0,
+                "error": account_state["error"],
+                "relay_connected": tstate.get("provider") == "render_relay" and tstate.get("status") == "connected",
+            }
+
     def _track_ws(websocket: WebSocket) -> None:
         _, did = auth.current_device(websocket)
         for key in list(live_sockets):
@@ -552,6 +609,45 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
             raise HTTPException(status_code=403, detail="QR verilerine yalnızca bu bilgisayardan doğrudan erişilebilir.")
         return await asyncio.to_thread(_build_qr_payload)
 
+    # ---- Account link (only from this PC's own screen) ----
+    def _require_local(request: Request) -> None:
+        if not _is_local_direct_request(request):
+            raise HTTPException(status_code=403, detail="Hesap bağlama yalnızca bu bilgisayardan yapılabilir.")
+
+    @app.get("/api/local/account")
+    async def local_account_status(request: Request) -> dict[str, Any]:
+        _require_local(request)
+        return _account_payload()
+
+    @app.post("/api/local/account/link-code")
+    async def local_account_link_code(request: Request) -> dict[str, Any]:
+        _require_local(request)
+        state = _account_payload()
+        if not state["relay_connected"]:
+            raise HTTPException(status_code=409, detail="Önce uzaktan erişim (sqnova relay) bağlanmalı. Birkaç saniye bekleyip tekrar deneyin.")
+        with account_lock:
+            account_state.update(code=None, code_expires_at=0.0, error=None)
+        if not await asyncio.to_thread(tunnel.request_link_code):
+            raise HTTPException(status_code=502, detail="Relay'e ulaşılamadı. Tekrar deneyin.")
+        for _ in range(50):  # wait up to 5 s for the relay's reply
+            state = _account_payload()
+            if state["code"] or state["error"]:
+                break
+            await asyncio.sleep(0.1)
+        return state
+
+    @app.post("/api/local/account/unlink")
+    async def local_account_unlink(request: Request) -> dict[str, Any]:
+        _require_local(request)
+        # The relay is the authority: unlinking only locally would be undone on the next connect.
+        if not _account_payload()["relay_connected"] or not await asyncio.to_thread(tunnel.unlink_account):
+            raise HTTPException(status_code=409, detail="Relay bağlantısı yok; hesap bağlantısı şu an kaldırılamıyor.")
+        for _ in range(50):
+            if not config.account_owner_id:
+                break
+            await asyncio.sleep(0.1)
+        return _account_payload()
+
     @app.post("/api/local/tunnel/restart")
     async def local_tunnel_restart(request: Request) -> dict[str, Any]:
         if not _is_local_direct_request(request):
@@ -615,6 +711,16 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
   <img class="brand" src="/static/logo.png" alt="sqnova Software" />
   <h2 style="margin:0 0 6px;">Telefonla Okut & Bağlan</h2>
   <p style="margin:0;color:#94a3b8;font-size:.86rem;">iPhone veya Android kamerasıyla QR kodu okutun.</p>
+  <div id="acct-box" style="background:#0b1220;border:1px solid rgba(56,189,248,.35);border-radius:14px;padding:14px;margin:6px 0 12px;text-align:left;">
+    <div style="font-weight:600;margin-bottom:4px;">👤 sqnova Hesabı</div>
+    <div id="acct-text" style="color:#94a3b8;font-size:.84rem;line-height:1.45;">Durum kontrol ediliyor…</div>
+    <div id="acct-code" class="hidden" style="font-family:Consolas,monospace;font-size:2rem;letter-spacing:.25em;text-align:center;margin:10px 0 4px;color:#f8fafc;"></div>
+    <div id="acct-code-sub" class="hidden" style="color:#94a3b8;font-size:.78rem;text-align:center;"></div>
+    <div style="display:flex;gap:8px;margin-top:10px;">
+      <button id="acct-link-btn" class="mini-btn hidden" type="button">🔗 Hesaba Bağla</button>
+      <button id="acct-unlink-btn" class="mini-btn hidden" type="button">Bağlantıyı Kaldır</button>
+    </div>
+  </div>
   <div class="tabs">
     <button id="tab-remote" class="tab-btn active" type="button">🌍 Farklı İnternet (4G/5G)</button>
     <button id="tab-local" class="tab-btn" type="button">🏠 Aynı Wi-Fi (Yerel)</button>
@@ -729,6 +835,50 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     setTimeout(poll, connected ? 15000 : 2000);
   }}
 
+  let acct = null;
+  function renderAccount() {{
+    const a = acct || {{}};
+    const txt = $("acct-text"), code = $("acct-code"), sub = $("acct-code-sub");
+    $("acct-link-btn").classList.toggle("hidden", !!a.linked);
+    $("acct-unlink-btn").classList.toggle("hidden", !a.linked);
+    code.classList.toggle("hidden", !a.code || a.linked);
+    sub.classList.toggle("hidden", !a.code || a.linked);
+    if (a.linked) {{
+      txt.innerHTML = "✅ Bu bilgisayar <b style='color:#f8fafc'></b> hesabına bağlı. Telefonda giriş yapınca QR gerekmez.";
+      txt.querySelector("b").textContent = a.email || "";
+    }} else if (a.code) {{
+      txt.textContent = "Telefonda sqnova → Bilgisayarlarım → Bilgisayar ekle bölümüne bu kodu yazın:";
+      code.textContent = a.code;
+      sub.textContent = "Kod " + Math.ceil(a.code_expires_in / 60) + " dakika geçerli.";
+    }} else if (a.error) {{
+      txt.textContent = a.error;
+    }} else {{
+      txt.textContent = a.relay_connected
+        ? "Hesabınıza bağlayın; telefonda bir kez giriş yapınca her açılışta QR okutmanız gerekmez."
+        : "Uzaktan erişim bağlanınca bu bilgisayarı hesabınıza bağlayabilirsiniz.";
+    }}
+    $("acct-link-btn").disabled = !a.relay_connected;
+  }}
+  async function acctCall(path, method) {{
+    try {{
+      const r = await fetch(path, {{ method: method || "GET", cache: "no-store" }});
+      const j = await r.json().catch(() => ({{}}));
+      if (!r.ok) {{ acct = Object.assign({{}}, acct, {{ error: j.detail || "Hata", code: null }}); }} else {{ acct = j; }}
+    }} catch (_) {{}}
+    renderAccount();
+  }}
+  $("acct-link-btn").addEventListener("click", async () => {{
+    $("acct-link-btn").disabled = true;
+    await acctCall("/api/local/account/link-code", "POST");
+  }});
+  $("acct-unlink-btn").addEventListener("click", async () => {{
+    if (!confirm("Bu bilgisayarın hesap bağlantısı kaldırılsın mı?")) return;
+    await acctCall("/api/local/account/unlink", "POST");
+  }});
+  (function acctPoll() {{
+    acctCall("/api/local/account").finally(() => setTimeout(acctPoll, acct && acct.code && !acct.linked ? 2000 : 6000));
+  }})();
+
   render();
   setTimeout(poll, 2000);
 }})();
@@ -753,6 +903,9 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     async def get_persistent_token(request: Request) -> dict[str, Any]:
         """Issue a fresh long-lived token for saving this PC on the phone (same paired device)."""
         _, did = auth.current_device(request)
+        if did == ACCOUNT_DEVICE_ID:
+            # Account sessions live on the relay; no PC token is handed out for them.
+            return {"token": None, "ttl_seconds": 0}
         return {
             "token": auth.create_session_token(did),
             "ttl_seconds": config.session_ttl_seconds,
@@ -764,9 +917,11 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
 
     @app.get("/api/auth/status")
     async def auth_status(request: Request) -> dict[str, Any]:
+        account = auth.is_account_connection(request)
         return {
-            "authenticated": auth.is_request_authenticated(request),
+            "authenticated": account or auth.is_request_authenticated(request),
             "allow_shell": config.allow_shell,
+            "account": config.account_owner_email if account else None,
         }
 
     @app.post("/api/auth/login")
@@ -824,7 +979,7 @@ def create_app(cfg: PanelConfig | None = None, tunnel_manager: RemoteTunnelManag
     @app.post("/api/auth/logout")
     async def logout(request: Request, response: Response) -> dict[str, bool]:
         ok, did = auth.current_device(request)
-        if ok and did:
+        if ok and did and did != ACCOUNT_DEVICE_ID:
             await asyncio.to_thread(device_store.revoke, did)
             await _close_device_sockets(did)
         response.delete_cookie(SESSION_COOKIE_NAME)

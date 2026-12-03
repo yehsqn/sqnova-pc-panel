@@ -338,6 +338,17 @@
 
   $("logout-btn").addEventListener("click", async () => {
     clearSavedToken();
+    if (state.account) {
+      // Signed in with a sqnova account on the relay: sign out there and go back to the PC list.
+      await fetch("/relay/account/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      }).catch(() => {});
+      location.href = "/pcs";
+      return;
+    }
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     showAuth();
   });
@@ -4437,8 +4448,9 @@
     try {
       const status = await api("/api/auth/status");
       state.allowShell = !!status.allow_shell;
+      state.account = status.account || null;
       if (status.authenticated) {
-        if (!getSavedToken()) {
+        if (!state.account && !getSavedToken()) {
           const tok = await api("/api/auth/token").catch(() => null);
           if (tok && tok.token) saveToken(tok.token);
         }

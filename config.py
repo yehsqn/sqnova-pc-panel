@@ -135,6 +135,10 @@ class PanelConfig:
     require_device_approval: bool = True
     # Tokens issued before device pairing existed keep working until revoked once.
     legacy_sessions_allowed: bool = True
+    # sqnova account this PC is linked to on the shared relay (empty = not linked).
+    # Requests the relay forwards for this account are accepted without PIN/QR.
+    account_owner_id: str = ""
+    account_owner_email: str = ""
 
     @property
     def file_roots(self) -> dict[str, Path]:
@@ -222,6 +226,8 @@ def load_config(config_path: Path | None = None) -> PanelConfig:
         else {},
         require_device_approval=bool(data.get("require_device_approval", True)),
         legacy_sessions_allowed=bool(data.get("legacy_sessions_allowed", True)),
+        account_owner_id=str(data.get("account_owner_id") or "").strip()[:64],
+        account_owner_email=str(data.get("account_owner_email") or "").strip()[:254],
     )
 
     if (

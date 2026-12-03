@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#09090b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="sqnova" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="apple-touch-icon" href="/static/icon-180.png" />
+  <title>sqnova — Bilgisayarlarım</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:#09090b;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+      padding:calc(24px + env(safe-area-inset-top)) 18px 32px}
+    main{max-width:520px;margin:0 auto}
+    h1{font-size:1.35rem;margin:0 0 4px}
+    .sub{color:#94a3b8;font-size:.9rem;margin:0 0 20px}
+    .top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+    .who{color:#94a3b8;font-size:.8rem;text-align:right;overflow-wrap:anywhere}
+    .who button{margin-top:6px}
+    .list{display:flex;flex-direction:column;gap:10px}
+    .pc{display:flex;align-items:center;gap:12px;padding:14px;border-radius:14px;background:#141418;border:1px solid rgba(255,255,255,.08);
+      text-decoration:none;color:inherit}
+    .pc:active{transform:scale(.99)}
+    .dot{width:10px;height:10px;border-radius:50%;background:#475569;flex-shrink:0}
+    .dot.on{background:#00f5a0;box-shadow:0 0 10px rgba(0,245,160,.6)}
+    .meta{flex:1;min-width:0}
+    .name{font-weight:600;overflow-wrap:anywhere}
+    .st{font-size:.8rem;color:#94a3b8;margin-top:2px}
+    .ghost{background:none;border:1px solid rgba(255,255,255,.12);color:#94a3b8;border-radius:10px;padding:6px 10px;font-size:.8rem;cursor:pointer}
+    .card{background:#141418;border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:18px;margin-top:18px}
+    .card h2{font-size:1rem;margin:0 0 6px}
+    .card p{color:#94a3b8;font-size:.86rem;line-height:1.5;margin:0 0 12px}
+    .empty{color:#94a3b8;font-size:.9rem;line-height:1.5;background:#141418;border:1px dashed rgba(255,255,255,.12);border-radius:14px;padding:16px}
+    label{display:block;font-size:.8rem;color:#cbd5e1;margin:10px 0 4px}
+    input{width:100%;padding:12px 13px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#0b0b0e;color:#f8fafc;font-size:1rem}
+    input:focus{outline:2px solid #38bdf8;outline-offset:1px}
+    .code{text-transform:uppercase;letter-spacing:.25em;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:1.25rem;text-align:center}
+    .primary{width:100%;margin-top:14px;appearance:none;border:none;border-radius:12px;padding:12px 18px;background:linear-gradient(135deg,#38bdf8,#6366f1);
+      color:#fff;font-weight:600;font-size:.95rem;cursor:pointer}
+    .primary:disabled{opacity:.6}
+    .tabs{display:flex;gap:6px;background:#0b0b0e;border-radius:12px;padding:4px;margin-bottom:6px}
+    .tabs button{flex:1;border:none;border-radius:9px;padding:9px;background:none;color:#94a3b8;font-weight:600;cursor:pointer}
+    .tabs button.on{background:#1f1f26;color:#f8fafc}
+    .msg{font-size:.85rem;margin-top:10px;min-height:1.2em}
+    .msg.err{color:#fda4af}.msg.ok{color:#6ee7b7}
+    .hidden{display:none}
+    .brand{margin-top:22px;color:#64748b;font-size:.78rem}
+  </style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <div>
+      <h1>Bilgisayarlarım</h1>
+      <p class="sub" id="subtitle">Yükleniyor…</p>
+    </div>
+    <div class="who hidden" id="who"><span id="who-email"></span><br><button class="ghost" id="logout" type="button">Çıkış yap</button></div>
+  </div>
+
+  <section id="auth" class="card hidden" aria-label="Giriş">
+    <div class="tabs" role="tablist">
+      <button type="button" id="tab-login" class="on" role="tab">Giriş yap</button>
+      <button type="button" id="tab-register" role="tab">Hesap oluştur</button>
+    </div>
+    <form id="auth-form" autocomplete="on">
+      <label for="email">E-posta</label>
+      <input id="email" name="email" type="email" autocomplete="username" inputmode="email" required />
+      <label for="password">Şifre</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" minlength="8" required />
+      <button class="primary" id="auth-submit" type="submit">Giriş yap</button>
+      <div class="msg" id="auth-msg" role="status"></div>
+    </form>
+  </section>
+
+  <section id="account" class="hidden">
+    <div id="list" class="list"></div>
+    <div class="card">
+      <h2>Bilgisayar ekle</h2>
+      <p>Eklemek istediğiniz bilgisayarda sqnova panelini açın, <strong style="color:#f8fafc">Hesaba Bağla</strong> deyin ve ekrandaki 6 haneli kodu buraya yazın.</p>
+      <form id="link-form">
+        <label for="code">Bağlantı kodu</label>
+        <input id="code" class="code" maxlength="7" autocomplete="one-time-code" placeholder="ABC-123" required />
+        <label for="pcname">Bilgisayar adı (isteğe bağlı)</label>
+        <input id="pcname" maxlength="80" placeholder="Örn. Ev PC" />
+        <button class="primary" type="submit">Bilgisayarı ekle</button>
+        <div class="msg" id="link-msg" role="status"></div>
+      </form>
+    </div>
+  </section>
+
+  <section id="legacy" class="hidden">
+    <div class="card">
+      <h2>Bu cihazda kayıtlı eski bağlantılar</h2>
+      <p>QR ile eklenmiş bilgisayarlar. Hesabınıza eklediğinizde bunlara gerek kalmaz.</p>
+      <div id="legacy-list" class="list"></div>
+    </div>
+  </section>
+
+  <div class="brand">Bu bir <strong>sqnova software</strong> ürünüdür.</div>
+</main>
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  const esc = (t) => String(t == null ? "" : t).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const LEGACY_KEY = "pc_panel_saved_pcs";
+  let mode = "login";
+
+  async function call(path, body){
+    const opts = { method: body === undefined ? "GET" : "POST", credentials: "same-origin", headers: {} };
+    if (body !== undefined){ opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    const r = await fetch(path, opts);
+    let data = {};
+    try { data = await r.json(); } catch(_) {}
+    if (!r.ok) { const e = new Error(data.detail || "Bir hata oluştu."); e.status = r.status; throw e; }
+    return data;
+  }
+  function setMsg(el, text, ok){ el.textContent = text || ""; el.className = "msg " + (ok ? "ok" : "err"); }
+  function ago(ts){
+    if (!ts) return "";
+    const s = Math.max(0, Math.floor(Date.now()/1000 - ts));
+    if (s < 3600) return Math.max(1, Math.floor(s/60)) + " dk önce";
+    if (s < 86400) return Math.floor(s/3600) + " sa önce";
+    return Math.floor(s/86400) + " gün önce";
+  }
+
+  function setMode(m){
+    mode = m;
+    $("tab-login").classList.toggle("on", m === "login");
+    $("tab-register").classList.toggle("on", m === "register");
+    $("auth-submit").textContent = m === "login" ? "Giriş yap" : "Hesap oluştur";
+    $("password").autocomplete = m === "login" ? "current-password" : "new-password";
+    setMsg($("auth-msg"), "");
+  }
+  $("tab-login").onclick = () => setMode("login");
+  $("tab-register").onclick = () => setMode("register");
+
+  $("auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("auth-submit"); btn.disabled = true;
+    try {
+      await call(mode === "login" ? "/relay/account/login" : "/relay/account/register",
+        { email: $("email").value, password: $("password").value });
+      $("password").value = "";
+      await boot();
+    } catch (err) { setMsg($("auth-msg"), err.message); }
+    finally { btn.disabled = false; }
+  });
+
+  $("logout").onclick = async () => { try { await call("/relay/account/logout", {}); } catch(_) {} boot(); };
+
+  $("code").addEventListener("input", (e) => {
+    const raw = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+    e.target.value = raw.length > 3 ? raw.slice(0,3) + "-" + raw.slice(3) : raw;
+  });
+  $("link-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await call("/relay/account/pcs/link", { code: $("code").value, name: $("pcname").value });
+      $("code").value = ""; $("pcname").value = "";
+      setMsg($("link-msg"), "Bilgisayar hesabınıza eklendi.", true);
+      loadPcs();
+    } catch (err) { setMsg($("link-msg"), err.message); }
+  });
+
+  async function loadPcs(){
+    const box = $("list");
+    let data;
+    try { data = await call("/relay/account/pcs"); }
+    catch (err) { box.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; return; }
+    const pcs = data.pcs || [];
+    if (!pcs.length){ box.innerHTML = '<div class="empty">Henüz bilgisayar eklenmemiş. Aşağıdan kodla ekleyin.</div>'; return; }
+    box.innerHTML = "";
+    pcs.forEach((p) => {
+      const a = document.createElement("a");
+      a.className = "pc"; a.href = "/pc/" + p.pc_id + "/";
+      a.innerHTML = '<span class="dot' + (p.online ? " on" : "") + '"></span><div class="meta"><div class="name">' + esc(p.name || "Bilgisayar") +
+        '</div><div class="st">' + (p.online ? "Çevrimiçi" : "Kapalı veya uykuda" + (p.last_seen_at ? " • " + ago(p.last_seen_at) : "")) +
+        '</div></div><button class="ghost" type="button">Kaldır</button>';
+      a.querySelector("button").addEventListener("click", async (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        if (!confirm((p.name || "Bu bilgisayar") + " hesabınızdan kaldırılsın mı? Tekrar eklemek için PC'de yeni kod almanız gerekir.")) return;
+        try { await call("/relay/account/pcs/" + p.pc_id + "/unlink", {}); } catch (err) { alert(err.message); }
+        loadPcs();
+      });
+      box.appendChild(a);
+    });
+  }
+
+  function loadLegacy(){
+    let pcs = [];
+    try { pcs = JSON.parse(localStorage.getItem(LEGACY_KEY) || "[]"); } catch(_) {}
+    pcs = (Array.isArray(pcs) ? pcs : []).filter((p) => p && /^[0-9a-f]{20}$/.test(p.pc_id || ""));
+    $("legacy").classList.toggle("hidden", !pcs.length);
+    if (!pcs.length) return;
+    const box = $("legacy-list"); box.innerHTML = "";
+    pcs.forEach((p) => {
+      const a = document.createElement("a");
+      a.className = "pc"; a.href = "/pc/" + p.pc_id + "/";
+      a.innerHTML = '<span class="dot"></span><div class="meta"><div class="name">' + esc(p.hostname || "Bilgisayar") + '</div></div><button class="ghost" type="button">Sil</button>';
+      a.querySelector("button").addEventListener("click", (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        try { localStorage.setItem(LEGACY_KEY, JSON.stringify(pcs.filter((x) => x.pc_id !== p.pc_id))); } catch(_) {}
+        loadLegacy();
+      });
+      box.appendChild(a);
+    });
+  }
+
+  async function boot(){
+    let me = null;
+    try { me = await call("/relay/account/me"); } catch(_) {}
+    const authed = !!(me && me.email);
+    $("auth").classList.toggle("hidden", authed);
+    $("account").classList.toggle("hidden", !authed);
+    $("who").classList.toggle("hidden", !authed);
+    $("subtitle").textContent = authed ? "Bağlanmak istediğiniz bilgisayara dokunun." : "Bilgisayarlarınıza bağlanmak için giriş yapın.";
+    if (authed){ $("who-email").textContent = me.email; loadPcs(); }
+    loadLegacy();
+  }
+  boot();
+  setInterval(() => { if (!$("account").classList.contains("hidden") && !document.hidden) loadPcs(); }, 15000);
+})();
+</script>
+</body>
+</html>

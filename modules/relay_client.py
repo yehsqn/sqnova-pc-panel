@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import threading
 from typing import Any, Callable
 from urllib.parse import quote
@@ -13,6 +14,10 @@ import httpx
 import websockets
 
 _RECONNECT_BACKOFF = (2, 5, 10, 15)
+_RELAY_USER_HEADER = "x-sqnova-relay-user"
+_RELAY_AUTH_HEADER = "x-sqnova-relay-auth"
+# Account/link messages from the relay handed to the app (hello owner, link codes, …).
+_ACCOUNT_EVENTS = ("link_code", "link_error", "linked", "unlinked")
 
 
 class RelayBridgeClient:
@@ -24,16 +29,60 @@ class RelayBridgeClient:
         relay_url: str,
         relay_secret: str,
         on_status: Callable[[str, str | None, str | None], None] | None = None,
+        account_secret: str = "",
+        on_account_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._local_port = int(local_port)
         self._relay_url = relay_url.strip().rstrip("/")
         self._relay_secret = relay_secret.strip()
         self._on_status = on_status
+        self._account_secret = account_secret
+        self._on_account_event = on_account_event
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_stop: asyncio.Event | None = None
+        self._agent_ws: Any = None
+        self._send_lock: asyncio.Lock | None = None
+
+    def _identity_headers(self, msg: dict[str, Any], headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Drop any x-sqnova-* a visitor smuggled in; add the account identity the relay vouched for."""
+        clean = [(k, v) for k, v in headers if not k.lower().startswith("x-sqnova-")]
+        user = msg.get("user")
+        if isinstance(user, dict) and user.get("id") and self._account_secret:
+            clean.append((_RELAY_USER_HEADER, str(user["id"])))
+            clean.append((_RELAY_AUTH_HEADER, self._account_secret))
+        return clean
+
+    def _emit_account(self, event: dict[str, Any]) -> None:
+        if self._on_account_event is not None:
+            try:
+                self._on_account_event(event)
+            except Exception:
+                pass
+
+    def send_control(self, payload: dict[str, Any]) -> bool:
+        """Thread-safe: send a control message (link_start, unlink) on the live agent socket."""
+        loop, ws, lock = self._loop, self._agent_ws, self._send_lock
+        if loop is None or ws is None or lock is None:
+            return False
+
+        async def _send() -> None:
+            async with lock:
+                await ws.send(json.dumps(payload))
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send(), loop).result(timeout=5.0)
+            return True
+        except Exception:
+            return False
+
+    def request_link_code(self) -> bool:
+        return self.send_control({"t": "link_start"})
+
+    def unlink_account(self) -> bool:
+        return self.send_control({"t": "unlink"})
 
     def _ws_endpoint(self) -> str:
         base = self._relay_url
@@ -75,7 +124,7 @@ class RelayBridgeClient:
         req_id = msg["id"]
         method = msg.get("method", "GET")
         path = msg.get("path", "/")
-        headers = [(k, v) for k, v in msg.get("headers", [])]
+        headers = self._identity_headers(msg, [(k, v) for k, v in msg.get("headers", [])])
         body = base64.b64decode(msg.get("body_b64", ""))
         url = f"http://127.0.0.1:{self._local_port}{path}"
 
@@ -109,9 +158,13 @@ class RelayBridgeClient:
         agent_ws: Any,
         send_lock: asyncio.Lock,
         local_sockets: dict[str, Any],
+        user: dict[str, Any] | None = None,
     ) -> None:
         local_url = f"ws://127.0.0.1:{self._local_port}{path}"
-        extra_headers = [(k, v) for k, v in headers if k.lower() in ("cookie", "authorization", "user-agent")]
+        extra_headers = self._identity_headers(
+            {"user": user},
+            [(k, v) for k, v in headers if k.lower() in ("cookie", "authorization", "user-agent")],
+        )
         is_video = path.startswith("/ws/screen")
         latest_video: dict[str, bytes | None] = {"frame": None}
         video_ready = asyncio.Event()
@@ -193,6 +246,8 @@ class RelayBridgeClient:
                             open_timeout=15,
                         ) as agent_ws:
                             attempt = 0
+                            self._agent_ws = agent_ws
+                            self._send_lock = send_lock
                             self._emit_status("connected", self._relay_url, None)
 
                             stop_task = asyncio.create_task(stop_ev.wait())
@@ -215,6 +270,15 @@ class RelayBridgeClient:
                                         pc_id = str(msg.get("pc_id") or "")
                                         if pc_id:
                                             self._emit_status("connected", f"{self._relay_url}/pc/{pc_id}", None)
+                                            if "owner" in msg:
+                                                self._emit_account({"t": "hello", "owner": msg.get("owner")})
+                                            async with send_lock:
+                                                await agent_ws.send(
+                                                    json.dumps({"t": "info", "hostname": socket.gethostname()})
+                                                )
+                                        continue
+                                    if mtype in _ACCOUNT_EVENTS:
+                                        self._emit_account(msg)
                                         continue
                                     if mtype == "http_req":
                                         asyncio.create_task(
@@ -230,6 +294,7 @@ class RelayBridgeClient:
                                                 agent_ws,
                                                 send_lock,
                                                 local_sockets,
+                                                msg.get("user") if isinstance(msg.get("user"), dict) else None,
                                             )
                                         )
                                         ws_tasks[sid] = task
@@ -265,6 +330,8 @@ class RelayBridgeClient:
                             break
                         self._emit_status("error", None, f"Render röle bağlantı hatası: {exc}")
                     finally:
+                        self._agent_ws = None
+                        self._send_lock = None
                         for lws in list(local_sockets.values()):
                             try:
                                 await lws.close()

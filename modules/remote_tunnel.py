@@ -116,6 +116,17 @@ class RemoteTunnelManager:
         self._error: str | None = None
         self._download_progress: int | None = None
         self._started_at: float | None = None
+        # Account bridge (set by the app before start): per-process secret + event sink.
+        self.account_secret = ""
+        self.on_account_event: Callable[[dict[str, Any]], None] | None = None
+
+    def request_link_code(self) -> bool:
+        client = self._relay_client
+        return client.request_link_code() if client is not None else False
+
+    def unlink_account(self) -> bool:
+        client = self._relay_client
+        return client.unlink_account() if client is not None else False
 
     @property
     def provider(self) -> str:
@@ -567,6 +578,8 @@ class RemoteTunnelManager:
                     relay_url=self._relay_url,
                     relay_secret=self._relay_secret,
                     on_status=self._on_relay_status,
+                    account_secret=self.account_secret,
+                    on_account_event=self.on_account_event,
                 )
                 self._relay_client = client
                 client.start()
